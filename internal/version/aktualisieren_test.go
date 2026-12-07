@@ -174,3 +174,22 @@ func TestAktualisierenFehlermeldungen(t *testing.T) {
 		}
 	}
 }
+
+// Beim ersten Lauf nach einem tar-Ausrollen gibt es noch keine Datei VERSION: Das Skript meldet "unbekannt" ohne Fehlerzeile.
+func TestAktualisierenErsterLaufOhneVersionsdatei(t *testing.T) {
+	q := quelle(t, "0.1.0")
+	srv := server(t)
+	if err := os.Remove(filepath.Join(srv, "VERSION")); err != nil {
+		t.Fatal(err)
+	}
+	aus, err := aktualisiere(t, srv, q, nil)
+	if err != nil {
+		t.Fatalf("aktualisieren: %v\n%s", err, aus)
+	}
+	if strings.Contains(aus, "No such file") {
+		t.Errorf("Ausgabe enthält eine Fehlerzeile zur fehlenden Datei VERSION: %s", aus)
+	}
+	if !strings.Contains(aus, "Stand vorher: unbekannt") || !strings.Contains(aus, "Stand jetzt: 0.1.0 (v0.1.0)") {
+		t.Errorf("Ausgabe nennt Vorher und Jetzt nicht: %s", aus)
+	}
+}
