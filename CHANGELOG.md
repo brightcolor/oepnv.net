@@ -5,6 +5,10 @@ in Konfiguration, Datenformat oder API.
 
 ## Unveröffentlicht
 
+- Neu: `deploy/aktualisieren.sh` holt einen Tag von GitHub, bringt die Dateien auf diesen Stand, sichert das laufende Image als
+  Rückweg und ruft `ausrollen.sh` auf (`sudo bash aktualisieren.sh [vX.Y.Z]`). Einstellungen: `AKTUALISIEREN_QUELLE`,
+  `AKTUALISIEREN_AUSROLLEN`, `AKTUALISIEREN_BILD`, `AKTUALISIEREN_BILDER_BEHALTEN`. Beschreibung in `docs/betrieb.md`.
+
 ## 0.2.1 (07.12.2026)
 
 - Sicherheit: `golang.org/x/image` auf 0.48.0 und OpenTelemetry (`otel`, `otel/trace`) auf 1.48.0 aktualisiert. Das schließt
