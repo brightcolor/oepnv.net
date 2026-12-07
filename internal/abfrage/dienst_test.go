@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -224,13 +225,16 @@ type sqlLeser struct {
 		teil   string
 		zeilen [][]any
 	}
+	mu   sync.Mutex // Abfragen laufen nebeneinander (Dienst.nebeneinander)
 	sqls []string
 	par  [][]any // Parameter je Abfrage
 }
 
 func (l *sqlLeser) Zeilen(_ context.Context, sql string, par ...any) (driver.Rows, error) {
+	l.mu.Lock()
 	l.sqls = append(l.sqls, sql)
 	l.par = append(l.par, par)
+	l.mu.Unlock()
 	for _, r := range l.regeln {
 		if strings.Contains(sql, r.teil) {
 			return &testZeilen{daten: r.zeilen}, nil
