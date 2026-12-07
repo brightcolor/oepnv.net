@@ -58,10 +58,11 @@ haupt() {
   g rev-parse --quiet --verify "refs/tags/$tag^{commit}" >/dev/null \
     || fehler "Das Tag $tag gibt es in $AKTUALISIEREN_QUELLE nicht. Vorhanden sind: $(g tag --list 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -n 5 | tr '\n' ' ')"
 
-  vorher="$(tr -d '[:space:]' < "$wurzel/VERSION" 2>/dev/null || true)"
-  echo "Stand vorher: ${vorher:-unbekannt}"
+  # Version aus der Datei VERSION; gibt es sie noch nicht (erster Lauf nach einem tar-Ausrollen), steht "unbekannt" da
+  stand() { if [ -r "$wurzel/VERSION" ]; then tr -d '[:space:]' < "$wurzel/VERSION"; else printf 'unbekannt'; fi; }
+  echo "Stand vorher: $(stand)"
   g checkout --quiet --force "refs/tags/$tag"
-  echo "Stand jetzt: $(tr -d '[:space:]' < "$wurzel/VERSION" 2>/dev/null || echo unbekannt) ($tag)"
+  echo "Stand jetzt: $(stand) ($tag)"
 
   if [ "$AKTUALISIEREN_AUSROLLEN" = "nein" ]; then
     echo "AKTUALISIEREN_AUSROLLEN=nein: Dateien sind auf $tag, ausgerollt wird nicht."

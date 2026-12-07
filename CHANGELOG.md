@@ -5,6 +5,8 @@ in Konfiguration, Datenformat oder API.
 
 ## Unveröffentlicht
 
+- `deploy/aktualisieren.sh` meldet beim ersten Lauf ohne Datei `VERSION` „unbekannt“ und schreibt keine Fehlerzeile mehr.
+
 ## 0.3.0 (07.12.2026)
 
 - Neu: `deploy/aktualisieren.sh` holt einen Tag von GitHub, bringt die Dateien auf diesen Stand, sichert das laufende Image als
