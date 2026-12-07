@@ -94,7 +94,7 @@ diesen Dateien kollidieren.
   (`0.4.2` wird `1.0.0`), `minor` die zweite (`0.4.2` wird `0.5.0`), `patch` die dritte (`0.4.2` wird `0.4.3`).
   Trägt ein Pull Request mehrere dieser Labels, gilt das höchste. Ohne eines gilt `patch`. Als Faustregel:
   `major` für Brüche in Konfiguration, Datenformat oder API, `minor` für neue Funktionen, `patch` für Korrekturen.
-- **Ablauf:** Der Lauf nimmt die höchste Version unter den Tags `v*` (ohne Tag die Datei `VERSION`), rechnet mit
+- **Ablauf:** Der Lauf startet beim Push des Merge-Commits nach `main`, liest die Labels des zugehörigen Pull Requests (sie stehen vor dem Merge) und nimmt die höchste Version unter den Tags `v*` (ohne Tag die Datei `VERSION`), rechnet mit
   `bin/next-version` und trägt das Ergebnis mit `bin/set-version` ein: in `VERSION`, in die Konstante in
   `internal/version/version.go` und in `README.md`, `CHANGELOG.md` und `docs/betrieb.md`. Dann entstehen ein Commit
   (`Version X.Y.Z (Pull Request #N)`, mit `[skip ci]`) und das annotierte Tag `vX.Y.Z`. Die Läufe warten aufeinander.
