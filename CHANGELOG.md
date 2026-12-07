@@ -5,6 +5,8 @@ in Konfiguration, Datenformat oder API.
 
 ## Unveröffentlicht
 
+## 0.3.0 (07.12.2026)
+
 - Neu: `deploy/aktualisieren.sh` holt einen Tag von GitHub, bringt die Dateien auf diesen Stand, sichert das laufende Image als
   Rückweg und ruft `ausrollen.sh` auf (`sudo bash aktualisieren.sh [vX.Y.Z]`). Einstellungen: `AKTUALISIEREN_QUELLE`,
   `AKTUALISIEREN_AUSROLLEN`, `AKTUALISIEREN_BILD`, `AKTUALISIEREN_BILDER_BEHALTEN`. Beschreibung in `docs/betrieb.md`.
