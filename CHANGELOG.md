@@ -5,6 +5,8 @@ in Konfiguration, Datenformat oder API.
 
 ## Unveröffentlicht
 
+## 0.2.0 (07.12.2026)
+
 - Der Quellcode ist öffentlich unter https://github.com/brightcolor/oepnv.net, Lizenz AGPL-3.0 mit zusätzlicher
   Bedingung nach Abschnitt 7 (b) in `NOTICE`.
 - Die Kopfzeile zeigt „Betrieben mit oepnv.net“ und einen Link „Quellcode“. Die neue Einstellung `editor.quellcode_url`
