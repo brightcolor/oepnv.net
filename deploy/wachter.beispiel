@@ -1,0 +1,31 @@
+# Einstellungen des Wächters und des Ausrollens. installiere-wachter.sh legt diese Datei einmal als
+# /etc/default/fahrtenschreiber-wachter an; Werte ohne # ändern die Vorgaben. Nach einer Änderung von WACHTER_INTERVALL
+# 'sudo bash installiere-wachter.sh' ausführen, alle anderen gelten ab dem nächsten Lauf.
+
+# Abstand zwischen zwei Läufen (systemd-Zeitangabe)
+#WACHTER_INTERVALL=5min
+# Dienste der compose.yml, die der Wächter prüft
+#WACHTER_DIENSTE="sammler verarbeiter auskunft gleise strassen clickhouse"
+# ja: Dienste mit abweichendem Stand neu erstellen (docker compose up -d); nein: nur prüfen und melden
+#WACHTER_ANGLEICHEN=ja
+# Meldung ab diesem Anteil der Speichergrenze (mem_limit) in Prozent
+#WACHTER_SPEICHER_PROZENT=85
+# Meldung, wenn seit dem letzten Lauf mindestens so viele Neustarts eines Dienstes dazukamen
+#WACHTER_NEUSTARTS=2
+# Sekunden, bevor derselbe Befund erneut gemeldet wird
+#WACHTER_WIEDERHOLUNG=21600
+# so viele Läufe in Folge, bevor Status oder Statusseite gemeldet werden
+#WACHTER_FEHLER_IN_FOLGE=2
+# letzte Logzeilen in der Meldung
+#WACHTER_LOGZEILEN=4
+# Statusseiten als "dienst=url" mit Leerzeichen getrennt; Vorgabe: aus deploy/.env (FS_STATUS, FS_VERARBEITER_STATUS, FS_AUSKUNFT_STATUS)
+#WACHTER_GESUNDHEIT="sammler=http://127.0.0.1:18090/health verarbeiter=http://127.0.0.1:8081/health auskunft=http://127.0.0.1:8082/health"
+# Wartungsdatei: liegt sie vor, tut der Wächter nichts (etwa beim Umbau von Hand: sudo touch /etc/fahrtenschreiber/wachter.aus)
+#WACHTER_AUS_DATEI=/etc/fahrtenschreiber/wachter.aus
+# Ordner für den Zustand des Wächters
+#WACHTER_ZUSTAND=/var/lib/fahrtenschreiber-wachter
+# 1: Meldungen nur ins Log schreiben (Probe)
+#WACHTER_TROCKEN=0
+# Beim Ausrollen: so viel Build-Cache bleibt, und so lange (Sekunden) darf jede Statusseite brauchen
+#AUSROLLEN_CACHE=3GB
+#AUSROLLEN_WARTEN=180

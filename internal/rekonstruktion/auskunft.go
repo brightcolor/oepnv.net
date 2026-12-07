@@ -1,0 +1,528 @@
+package rekonstruktion
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"runtime/debug"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/brightcolor/oepnv.net/internal/einstellungen"
+	"github.com/brightcolor/oepnv.net/internal/gattung"
+	"github.com/brightcolor/oepnv.net/internal/gleise"
+	"github.com/brightcolor/oepnv.net/internal/nutzung"
+	"github.com/brightcolor/oepnv.net/internal/sperre"
+)
+
+// ErrNichtBereit: Der Fahrplan ist noch nicht geladen.
+var ErrNichtBereit = errors.New("Die Auskunft lädt noch den Fahrplan. Bitte später erneut versuchen; den Fortschritt zeigt /health.")
+
+// EingabeFehler betrifft Ort oder Zeit der Anfrage (HTTP 400).
+type EingabeFehler struct{ error }
+
+// Auskunft beantwortet Reiseanfragen und hält Fahrplan und Echtzeit im Speicher.
+type Auskunft struct {
+	e     einstellungen.Auskunft
+	q     Quelle
+	geo   *Geo
+	log   *slog.Logger
+	zone  *time.Location
+	jetzt func() time.Time
+	// gattungen ordnen Linien für die Startseite Gattung und Bereich zu
+	gattungen gattung.Regeln
+	// echtzeit nennt die Echtzeitquellen in Rangfolge und wie sie zum Fahrplan passen
+	echtzeit Echtzeitplan
+
+	mu      sync.RWMutex
+	p       *Fahrplan
+	n       *Netz
+	r       *Router
+	tage    map[Datum]*Zeitleiste
+	genutzt map[Datum]time.Time
+	fehler  string
+
+	ladeMu    sync.Mutex           // Laden von Tagen und Fahrplan nacheinander
+	ladungen  map[Datum]*tagLadung // laufendes Laden je Tag; alle Anfragen nach dem Tag warten darauf (mu)
+	karte     kartenSpeicher
+	nina      *Nina
+	zeitraum  zeitraumSpeicher
+	zusatz    []func(*http.ServeMux) // weitere Routen, etwa der Abfrage-Editor
+	intern    []func(*http.ServeMux) // weitere Routen nur am internen Port
+	start     startSpeicher
+	reise     reiseSpeicher  // Reisezeiten abgeschlossener Tage
+	auftraege reiseAuftraege // laufende und kürzlich fertige Rechnungen der Reisezeiten
+	prognose  prognoseSpeicher
+
+	startseite       http.Handler     // die Anwendung unter / (MitStartseite)
+	nutzung          *nutzung.Zaehler // zählt die Nutzung der öffentlichen Seiten (MitNutzung), nil: aus
+	sperre           *sperre.Sperre   // weist Besucher aus gesperrten Ländern ab (MitSperre), nil: aus
+	live             liveSpeicher     // Livezahlen der Sicht „Zahlen“ (/start/live)
+	planAbdruck      uint64           // Abdruck des Echtzeitplans für die Tagesdateien
+	tagDateienMu     sync.Mutex       // je ein Schreiben einer Tagesdatei zugleich
+	tagDateienLaufen sync.WaitGroup   // laufende Schreiben (Tests warten darauf)
+}
+
+func NeueAuskunft(e einstellungen.Auskunft, q Quelle, geo *Geo, log *slog.Logger) (*Auskunft, error) {
+	zone, err := time.LoadLocation(e.Zeitzone)
+	if err != nil {
+		return nil, fmt.Errorf("auskunft.zeitzone %q ist unbekannt: %w", e.Zeitzone, err)
+	}
+	g, err := gattung.Lies(e.Gattungen)
+	if err != nil {
+		return nil, fmt.Errorf("auskunft.gattungen: %w", err)
+	}
+	plan, err := NeuerEchtzeitplan(e)
+	if err != nil {
+		return nil, err
+	}
+	nutzeragent := ""
+	if geo != nil {
+		nutzeragent = geo.Nutzeragent
+	}
+	return &Auskunft{e: e, q: q, geo: geo, log: log, zone: zone, jetzt: time.Now, gattungen: g, echtzeit: plan, tage: map[Datum]*Zeitleiste{}, genutzt: map[Datum]time.Time{},
+		ladungen: map[Datum]*tagLadung{}, planAbdruck: planAbdruck(plan),
+		nina: NeueNina(e.NinaURL, e.NinaQuellen, e.NinaAbstand.D(), e.NinaMax, nutzeragent, e.GeoZeitlimit.D())}, nil
+}
+
+// Lauf lädt den Fahrplan und hält ihn und die Echtzeit der geladenen Tage aktuell, bis ctx endet.
+func (a *Auskunft) Lauf(ctx context.Context) {
+	if a.e.ReiseZeitenMaxTage+2 > a.e.TageImSpeicher {
+		a.log.Warn("Reise rechnet über mehr Tage, als im Speicher bleiben: jede neue Strecke lädt dann ältere Tage nach und wird langsam. auskunft.tage_im_speicher auf reise_zeiten_max_tage + 2 (heute und morgen) setzen und echtzeit_max_aenderungen passend anheben",
+			"reise_zeiten_max_tage", a.e.ReiseZeitenMaxTage, "tage_im_speicher", a.e.TageImSpeicher)
+	}
+	go a.reiseNachts(ctx)
+	go a.messeLive(ctx)
+	a.raeumeTagDateien(true)
+	for ctx.Err() == nil {
+		if err := a.Aktualisiere(ctx); err != nil && ctx.Err() == nil {
+			a.log.Error("Aktualisieren der Auskunft fehlgeschlagen; neuer Versuch nach auskunft.nachladen", "fehler", err)
+		} else if a.e.Vorladen {
+			a.vorladen(ctx)
+		}
+		t := time.NewTimer(a.e.Nachladen.D())
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+		t.Stop()
+	}
+}
+
+// Aktualisiere lädt eine neue Fahrplanversion und neue Echtzeit der Tage ab gestern.
+func (a *Auskunft) Aktualisiere(ctx context.Context) error {
+	a.ladeMu.Lock()
+	defer a.ladeMu.Unlock()
+	v, err := a.q.NeuesteVersion(ctx, a.e.FahrplanQuelle)
+	if err != nil {
+		a.setzeFehler(err)
+		return err
+	}
+	a.mu.RLock()
+	alt := a.p
+	a.mu.RUnlock()
+	if alt == nil || alt.Version != v {
+		start := time.Now()
+		a.log.Info("Fahrplan wird geladen", "quelle", a.e.FahrplanQuelle, "version", v)
+		p, err := a.q.LadeFahrplan(ctx, a.e.FahrplanQuelle, v, a.zone)
+		if err != nil {
+			a.setzeFehler(err)
+			return err
+		}
+		if a.e.LinienOhneGleis && a.e.KarteStreckenDatei != "" {
+			if d, err := gleise.LiesDateiStrecken(a.e.KarteStreckenDatei); err == nil {
+				a.log.Info("Linien ohne Gleis mit neuem Typ geführt (linien_ohne_gleis der Streckendatei)", "linien", p.SetzeTypen(d.LinienOhneGleis), "in_datei", len(d.LinienOhneGleis))
+			}
+		}
+		if flach := p.MarkiereOhneSollzeiten(a.e.SollzeitenMindesthalte); flach > 0 {
+			if sq, ok := a.q.(sollQuelle); ok && len(a.e.SollzeitenErsatz) > 0 {
+				beginn := time.Now()
+				ersetzt, err := ErsetzeSollzeiten(ctx, p, sq, a.e.SollzeitenErsatz, a.echtzeit.Regeln, int32(a.e.SollzeitenToleranz.D().Seconds()), a.e.SollzeitenAnteil)
+				if err != nil {
+					a.log.Warn("Sollzeiten aus auskunft.sollzeiten_ersatz nicht übernommen; die Fahrten bleiben ohne Sollzeiten", "fehler", err)
+				}
+				a.log.Info("Sollzeiten übernommen", "quellen", a.e.SollzeitenErsatz, "fahrten", ersetzt, "von", flach,
+					"mit_eigenen_positionen", p.eigenePositionen, "sekunden", int(time.Since(beginn).Seconds()))
+			}
+			if rest := p.OhneSollzeiten(); rest > 0 {
+				a.log.Warn("Fahrten ohne verwertbare Sollzeiten (an allen Halten dieselbe Zeit); sie zählen nicht in Pünktlichkeit, Karte und Reisen",
+					"fahrten", rest, "anteil_prozent", 100*rest/max(len(p.Fahrten), 1))
+			}
+		}
+		if iq, ok := a.q.(irisQuelle); ok && len(a.e.IRISGattungen) > 0 {
+			g, err := iq.IRISGattungen(ctx, a.e.IRISGattungen, a.e.IRISGattungenTage)
+			if err != nil {
+				a.log.Warn("Gattungen aus IRIS nicht geladen; Fernverkehrslinien behalten ihre Nummer ohne Gattung", "fehler", err)
+			} else {
+				a.log.Info("Gattungen aus IRIS übernommen", "zugnummern", len(g), "fahrten", p.BenenneNachGattung(g))
+			}
+		}
+		n := NeuesNetz(p, a.e)
+		if a.e.SpeicherZurueckgeben {
+			defer debug.FreeOSMemory() // nach dem Tausch: der alte Fahrplan ist dann frei
+		}
+		a.mu.Lock()
+		a.p, a.n, a.r = p, n, NeuerRouter(p, n, a.e)
+		a.tage, a.genutzt, a.fehler = map[Datum]*Zeitleiste{}, map[Datum]time.Time{}, ""
+		a.mu.Unlock()
+		a.log.Info("Fahrplan geladen", "version", v, "fahrten", len(p.Fahrten), "halte", len(p.Halte), "sekunden", int(time.Since(start).Seconds()))
+	}
+	a.mu.RLock()
+	p := a.p
+	var neu, fertig []*Zeitleiste
+	gestern := DatumAus(a.jetzt().In(a.zone)) - 1
+	for d, z := range a.tage {
+		if d >= gestern {
+			neu = append(neu, z)
+		} else if !z.Abgeschlossen() {
+			fertig = append(fertig, z)
+		}
+	}
+	a.mu.RUnlock()
+	for _, z := range fertig { // seit dem letzten Lauf vor gestern gerutscht: wird nicht mehr nachgeladen
+		a.schliesseAb(p, z)
+	}
+	for _, z := range neu {
+		if err := a.q.LadeEchtzeit(ctx, p, z, a.echtzeit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *Auskunft) setzeFehler(err error) {
+	a.mu.Lock()
+	a.fehler = err.Error()
+	a.mu.Unlock()
+}
+
+// schliesseAb legt einen Tag, der nicht mehr nachgeladen wird, kompakt ab (Zeitleiste.Abschliessen) und schreibt
+// ihn in die Tagesdateien (auskunft.tag_dateien).
+func (a *Auskunft) schliesseAb(p *Fahrplan, z *Zeitleiste) {
+	start := time.Now()
+	vorher, nachher := z.Abschliessen()
+	if a.e.SpeicherZurueckgeben {
+		debug.FreeOSMemory()
+	}
+	a.log.Info("Echtzeit eines Tages kompakt abgelegt", "tag", z.Datum.String(), "aenderungen", nachher, "wiederholungen_gestrichen", vorher-nachher,
+		"millisekunden", time.Since(start).Milliseconds())
+	a.speichereTag(p, z)
+}
+
+// tagLadung ist das laufende Laden eines Tages; z und err gelten, sobald fertig geschlossen ist.
+type tagLadung struct {
+	p      *Fahrplan
+	fertig chan struct{}
+	z      *Zeitleiste
+	err    error
+}
+
+// tag liefert die Zeitleiste eines Betriebstags und lädt sie bei Bedarf. Das Laden hängt nicht an ctx:
+// Endet die Anfrage vorher, kehrt nur sie zurück; der Tag lädt bis auskunft.tag_laden_zeitlimit weiter
+// und kommt in den Speicher. Weitere Anfragen nach demselben Tag warten auf dieses eine Laden.
+func (a *Auskunft) tag(ctx context.Context, p *Fahrplan, d Datum) (*Zeitleiste, error) {
+	a.mu.Lock()
+	if z := a.tage[d]; z != nil && a.p == p {
+		a.genutzt[d] = time.Now()
+		a.mu.Unlock()
+		return z, nil
+	}
+	l := a.ladungen[d]
+	if l == nil || l.p != p {
+		l = &tagLadung{p: p, fertig: make(chan struct{})}
+		a.ladungen[d] = l
+		go a.ladeTag(context.WithoutCancel(ctx), l, d)
+	}
+	a.mu.Unlock()
+	select {
+	case <-l.fertig:
+		return l.z, l.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("Die Anfrage endete, bevor die Echtzeit für den %s geladen war; das Laden läuft weiter, die nächste Anfrage findet den Tag im Speicher: %w", d, context.Cause(ctx))
+	}
+}
+
+// ladeTag lädt einen Tag für alle wartenden Anfragen und legt ihn in den Speicher.
+func (a *Auskunft) ladeTag(basis context.Context, l *tagLadung, d Datum) {
+	z, err := a.ladeTagGesperrt(basis, l.p, d)
+	if err != nil {
+		a.log.Warn("Echtzeit eines Tages nicht geladen; die nächste Anfrage nach dem Tag lädt neu", "tag", d.String(), "fehler", err)
+	}
+	a.mu.Lock()
+	if a.ladungen[d] == l {
+		delete(a.ladungen, d)
+	}
+	if err == nil && a.p == l.p { // sonst Fahrplan inzwischen gewechselt: nur für die wartenden Anfragen
+		a.tage[d], a.genutzt[d] = z, time.Now()
+		a.verdraenge(d)
+	}
+	a.mu.Unlock()
+	l.z, l.err = z, err
+	close(l.fertig)
+}
+
+// ladeTagGesperrt lädt unter ladeMu, damit Tage nacheinander laden und der Speicher nicht kurzzeitig
+// über die Grenze steigt. Die Zeitgrenze zählt ab dem Beginn des Ladens, das Warten davor zählt nicht.
+func (a *Auskunft) ladeTagGesperrt(basis context.Context, p *Fahrplan, d Datum) (z *Zeitleiste, err error) {
+	a.ladeMu.Lock()
+	defer a.ladeMu.Unlock()
+	defer func() {
+		if r := recover(); r != nil { // läuft ohne Anfrage: ein Fehler beim Laden darf den Dienst nicht beenden
+			a.log.Error("Laden der Echtzeit eines Tages abgestürzt", "tag", d.String(), "fehler", r, "stapel", string(debug.Stack()))
+			z, err = nil, fmt.Errorf("Das Laden der Echtzeit für den %s ist an einem internen Fehler gescheitert. Später erneut versuchen; besteht das Problem weiter, das Log des Dienstes auskunft prüfen.", d)
+		}
+	}()
+	a.mu.RLock()
+	z = a.tage[d]
+	gleich := a.p == p
+	a.mu.RUnlock()
+	if z != nil && gleich {
+		return z, nil
+	}
+	abgeschlossen := d < DatumAus(a.jetzt().In(a.zone))-1 // wird nicht mehr nachgeladen
+	if abgeschlossen {
+		if z, ok := a.ladeTagDatei(p, d); ok {
+			return z, nil
+		}
+	}
+	grenze := a.e.TagLadenZeitlimit.D()
+	ctx, stop := context.WithTimeout(basis, grenze)
+	defer stop()
+	start := time.Now()
+	z = NeueZeitleisteMit(d, int(a.e.EchtzeitAbrufRaster.D().Seconds()))
+	if err := a.q.LadeEchtzeit(ctx, p, z, a.echtzeit); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("Die Echtzeit für den %s war nach %s (auskunft.tag_laden_zeitlimit) nicht fertig geladen. Später erneut versuchen; tritt das öfter auf, ClickHouse prüfen oder auskunft.tag_laden_zeitlimit erhöhen: %w", d, grenze, err)
+		}
+		return nil, err
+	}
+	z.Straffe()
+	if abgeschlossen {
+		a.schliesseAb(p, z)
+	}
+	if a.e.SpeicherZurueckgeben {
+		debug.FreeOSMemory() // frei gewordenen Speicher dem System zurückgeben, statt ihn bis zum nächsten Bedarf zu halten
+	}
+	zeilen, unpassend := z.Umfang()
+	a.log.Info("Echtzeit eines Tages geladen", "tag", d.String(), "aenderungen", zeilen, "unpassend", unpassend, "sekunden", int(time.Since(start).Seconds()))
+	return z, nil
+}
+
+// Zustand für /health.
+type Zustand struct {
+	Bereit   bool   `json:"bereit"`
+	Fahrplan string `json:"fahrplan,omitempty"`
+	Fahrten  int    `json:"fahrten"`
+	// OhneSollzeiten: Fahrten mit derselben Soll-Zeit an allen Halten (auskunft.sollzeiten_mindesthalte)
+	OhneSollzeiten int          `json:"fahrten_ohne_sollzeiten"`
+	Halte          int          `json:"halte"`
+	Tage           []TagZustand `json:"tage"`
+	Fehler         string       `json:"fehler,omitempty"`
+}
+
+type TagZustand struct {
+	Datum       string `json:"datum"`
+	Aenderungen int    `json:"aenderungen"`
+	Unpassend   int    `json:"unpassend"`
+	// je Quelle: Fahrten mit Echtzeit, gewichene Angaben, Angaben ohne Halt, Zuordnung fremder Fahrten
+	Fahrten   map[string]int             `json:"fahrten_je_quelle"`
+	Gewichen  map[string]int             `json:"gewichen"`
+	OhneHalt  map[string]int             `json:"ohne_halt"`
+	Zuordnung map[string]Zuordnungsstand `json:"zuordnung"`
+}
+
+func (a *Auskunft) Zustand() Zustand {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	z := Zustand{Bereit: a.p != nil, Fehler: a.fehler, Tage: []TagZustand{}}
+	if a.p != nil {
+		z.Fahrplan, z.Fahrten, z.Halte = a.p.Quelle+" "+a.p.Version, len(a.p.Fahrten), len(a.p.Halte)
+		z.OhneSollzeiten = a.p.OhneSollzeiten()
+	}
+	for d, t := range a.tage {
+		n, u := t.Umfang()
+		z.Tage = append(z.Tage, TagZustand{Datum: d.String(), Aenderungen: n, Unpassend: u, Fahrten: t.FahrtenJeQuelle(),
+			Gewichen: t.Verdraengt(), OhneHalt: t.OhneHalt(), Zuordnung: t.Zuordnung()})
+	}
+	sort.Slice(z.Tage, func(i, j int) bool { return z.Tage[i].Datum < z.Tage[j].Datum })
+	return z
+}
+
+// ParseZeit liest RFC 3339 oder „JJJJ-MM-TT HH:MM“ in Ortszeit.
+func (a *Auskunft) ParseZeit(s string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, nil
+	}
+	for _, f := range []string{"2006-01-02 15:04", "2006-01-02T15:04", "2006-01-02 15:04:05"} {
+		if t, err := time.ParseInLocation(f, s, a.zone); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, EingabeFehler{fmt.Errorf("Zeit %q ist nicht lesbar. Form: 2026-10-06 08:00 (Ortszeit) oder 2026-10-06T08:00:00+02:00.", s)}
+}
+
+// Reise beantwortet eine Anfrage: Soll, realistisch, rückblickend bestmöglich.
+func (a *Auskunft) Reise(ctx context.Context, von, nach string, ab time.Time) (*Antwort, error) {
+	a.mu.RLock()
+	p, n, r := a.p, a.n, a.r
+	a.mu.RUnlock()
+	if p == nil {
+		return nil, ErrNichtBereit
+	}
+	start, err := a.geo.Finde(ctx, von, p, n.SucheHalt)
+	if err != nil {
+		return nil, EingabeFehler{fmt.Errorf("Start: %w", err)}
+	}
+	ziel, err := a.geo.Finde(ctx, nach, p, n.SucheHalt)
+	if err != nil {
+		return nil, EingabeFehler{fmt.Errorf("Ziel: %w", err)}
+	}
+	d := DatumAus(ab.In(a.zone))
+	if err := p.Gueltig(d); err != nil {
+		return nil, EingabeFehler{err}
+	}
+	zugang, abgang := n.Zugang(start.Lat, start.Lon), n.Zugang(ziel.Lat, ziel.Lon)
+	if len(zugang) == 0 {
+		return nil, EingabeFehler{fmt.Errorf("Im Umkreis von %d m um den Start %q liegt kein Halt. Anderen Ort wählen oder auskunft.zugang_radius erhöhen.", a.e.ZugangRadius, start.Name)}
+	}
+	if len(abgang) == 0 {
+		return nil, EingabeFehler{fmt.Errorf("Im Umkreis von %d m um das Ziel %q liegt kein Halt. Anderen Ort wählen oder auskunft.zugang_radius erhöhen.", a.e.ZugangRadius, ziel.Name)}
+	}
+	letzter := DatumAus(ab.Add(a.e.MaxReisedauer.D()).In(a.zone))
+	var tage []Tag
+	for t := d - 1; t <= letzter; t++ {
+		z, err := a.tag(ctx, p, t)
+		if err != nil {
+			return nil, err
+		}
+		tage = append(tage, Tag{t, z})
+	}
+	t0 := ab.Unix()
+	starts := make([]Startpunkt, len(zugang))
+	for i, z := range zugang {
+		starts[i] = Startpunkt{Halt: z.Halt, Bereit: t0 + int64(z.Dauer), Gehen: z.Dauer}
+	}
+	direkt := int32(-1)
+	if g, ok := n.Direkt(start.Lat, start.Lon, ziel.Lat, ziel.Lon); ok {
+		direkt = g
+	}
+	suche := Suche{Ab: t0, Start: starts, Ziel: abgang, Direkt: direkt, Tage: tage}
+	suche.Bis = Soll
+	soll := r.Suche(suche)
+	suche.Bis = Ist
+	rueck := r.Suche(suche)
+	real := NeuerReisender(r, tage, abgang).Reise(t0, starts, direkt)
+
+	b := antwortBauer{a: a, p: p, tage: tage, ctx: ctx}
+	ant := &Antwort{Von: start, Nach: ziel, Abfahrt: ab.In(a.zone), Betriebstag: d.String(), Fahrplan: p.Quelle + " " + p.Version}
+	ant.Soll = b.fassung(soll, t0, nil)
+	ant.Rueckblickend = b.fassung(rueck, t0, nil)
+	ant.Realistisch = b.fassung(Weg{Gefunden: real.Erreicht, Ankunft: real.Ankunft, Abschnitte: real.Abschnitte}, t0, &real)
+	if soll.Gefunden {
+		for _, f := range []*Fassung{&ant.Realistisch, &ant.Rueckblickend} {
+			if f.Erreicht {
+				m := int((f.ankunft - soll.Ankunft) / 60)
+				f.GegenSollMin = &m
+			}
+		}
+	}
+	a.addTripPlatforms(ctx, ant)
+	ant.OhneEchtzeitProzent = b.ohneEchtzeit(real.Abschnitte)
+	if real.Ankunft > a.jetzt().Unix() || (!real.Erreicht && t0+int64(a.e.MaxReisedauer.D().Seconds()) > a.jetzt().Unix()) {
+		ant.Hinweise = append(ant.Hinweise, "Die Reise reicht in die Zukunft oder läuft noch. Ist-Zeiten und realistische Ankunft beruhen auf dem bisher bekannten Stand.")
+	}
+	if ant.OhneEchtzeitProzent > 0 {
+		ant.Hinweise = append(ant.Hinweise, fmt.Sprintf("%d %% der Fahrzeit des realistischen Reisenden lag auf Fahrten ohne Echtzeit; dort gilt Ist = Soll.", ant.OhneEchtzeitProzent))
+	}
+	return ant, nil
+}
+
+// verdraenge entfernt die am längsten ungenutzten Tage, solange mehr als auskunft.tage_im_speicher
+// Tage oder mehr als auskunft.echtzeit_max_aenderungen Änderungen im Speicher liegen. Der Tag
+// behalte bleibt immer. Kleine Tage (etwa künftige) zählen so kaum; früher verdrängten sie den
+// großen laufenden Tag, der danach jedes Mal neu geladen wurde. Aufruf mit gehaltenem a.mu.
+func (a *Auskunft) verdraenge(behalte Datum) {
+	summe := func() int64 {
+		var n int64
+		for _, z := range a.tage {
+			zeilen, _ := z.Umfang()
+			n += int64(zeilen)
+		}
+		return n
+	}
+	for len(a.tage) > a.e.TageImSpeicher || (len(a.tage) > 1 && summe() > a.e.EchtzeitMaxAenderungen) {
+		var aeltester Datum
+		erst := time.Time{}
+		for t, g := range a.genutzt {
+			if t != behalte && (erst.IsZero() || g.Before(erst)) {
+				aeltester, erst = t, g
+			}
+		}
+		if erst.IsZero() {
+			return
+		}
+		a.log.Info("Echtzeit eines Tages aus dem Speicher genommen", "tag", aeltester.String())
+		delete(a.tage, aeltester)
+		delete(a.genutzt, aeltester)
+	}
+}
+
+// vorladen holt die Echtzeit der Tage in den Speicher, die die Karte für „jetzt“ braucht (kurz nach
+// Mitternacht auch den Vortag), damit die erste Anfrage nicht darauf wartet (auskunft.vorladen).
+func (a *Auskunft) vorladen(ctx context.Context) {
+	a.mu.RLock()
+	p := a.p
+	a.mu.RUnlock()
+	if p == nil {
+		return
+	}
+	for _, tag := range a.kartenTage(p, a.jetzt()) {
+		if _, err := a.tag(ctx, p, tag); err != nil && ctx.Err() == nil {
+			a.log.Warn("Vorladen der Echtzeit fehlgeschlagen; sie wird bei der ersten Anfrage geladen", "tag", tag.String(), "fehler", err)
+		}
+	}
+	// danach die jüngsten abgeschlossenen Tage für Reise und Bahntafel, höchstens auskunft.vorladen_tage und nur,
+	// solange Platz bleibt: sonst verdrängten sie die Tage, die die Karte für „jetzt“ braucht
+	if a.e.VorladenTage == 0 {
+		return
+	}
+	heute := DatumAus(a.jetzt().In(a.zone))
+	erster := DatumAus(a.aufzeichnungsbeginn(ctx).In(a.zone))
+	for d, n := heute-1, 0; d >= erster && n < a.e.VorladenTage && ctx.Err() == nil; d-- {
+		if p.Gueltig(d) != nil {
+			continue
+		}
+		n++
+		geladen, platz := a.platzFuer(d)
+		if geladen {
+			continue
+		}
+		if !platz {
+			a.log.Info("Vorladen abgeschlossener Tage beendet: kein Platz mehr im Speicher (auskunft.tage_im_speicher, auskunft.echtzeit_max_aenderungen)", "bis_tag", (d + 1).String())
+			return
+		}
+		if _, err := a.tag(ctx, p, d); err != nil && ctx.Err() == nil {
+			a.log.Warn("Vorladen der Echtzeit fehlgeschlagen; sie wird bei der ersten Anfrage geladen", "tag", d.String(), "fehler", err)
+		}
+	}
+}
+
+// platzFuer sagt, ob der Tag schon im Speicher liegt und ob er noch hineinpasst, ohne einen anderen zu verdrängen
+// (geschätzt mit dem größten geladenen Tag).
+func (a *Auskunft) platzFuer(d Datum) (geladen, platz bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.tage[d] != nil {
+		return true, true
+	}
+	var summe, groesster int64
+	for _, z := range a.tage {
+		zeilen, _ := z.Umfang()
+		summe += int64(zeilen)
+		groesster = max(groesster, int64(zeilen))
+	}
+	return false, len(a.tage)+1 <= a.e.TageImSpeicher && summe+groesster <= a.e.EchtzeitMaxAenderungen
+}

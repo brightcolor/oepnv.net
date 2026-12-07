@@ -1,0 +1,193 @@
+package abfrage
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/brightcolor/oepnv.net/internal/einstellungen"
+)
+
+func teilZ(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func teilDienst(t *testing.T, e einstellungen.Editor) (*Dienst, *sqlLeser) {
+	t.Helper()
+	v, _ := LadeVerzeichnis(e, vorgabeGattungen)
+	l := &sqlLeser{regeln: []struct {
+		teil   string
+		zeilen [][]any
+	}{
+		{"HAVING argMax(abgeschlossen", nil}, // Stand der abgeschlossenen Tage (Zwischenspeicher): keine
+		{"argMax(name", [][]any{{"Hamburg", "Hamburg Hbf", float32(53.55), float32(10.0)}, {"Köln", "Köln Hbf", float32(50.94), float32(6.96)}, {"München", "München Hbf", float32(48.14), float32(11.56)}}},
+		{"GROUP BY g ORDER BY anz_halte DESC", [][]any{
+			{"Hamburg", f64(96.5), f64(0.9), f64(0.5), uint64(90000), uint64(85000)},
+			{"Köln", f64(74.0), f64(3.1), f64(2.0), uint64(70000), uint64(66000)},
+			{"München", f64(88.0), f64(1.4), f64(1.0), uint64(60000), uint64(59000)}}},
+		{"", [][]any{{f64(93.4), uint64(5000), uint64(4800)}}}, // Pünktlichkeit der Ansicht
+	}}
+	d := NeuerDienst(v, l, e)
+	d.jetzt = func() time.Time { return time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC) }
+	return d, l
+}
+
+// Der Link trägt Ansicht und eigenen Text; der Text wird bereinigt und gekürzt, fehlende Tage ergänzt wie in der
+// Anwendung (ab editor.ansicht_heute_ab_stunde der laufende Tag).
+func TestLiesTeilen(t *testing.T) {
+	e := einstellungen.Vorgaben().Editor
+	e.TeilenTextMax, e.TeilenMaxLaenge, e.AnsichtHeuteAbStunde = 12, 300, 20 // andere Werte als die Vorgaben
+	d, _ := teilDienst(t, e)
+	z := teilZ(t, map[string]any{"s": "ueberblick", "v": "2026-10-05", "b": "2026-10-06", "t": 3, "f": []Filter{{Dimension: "bahnhof", Operator: "ist", Werte: []string{"Köln Hbf"}}},
+		"n": "  Morgens\n\tist es knapp, sagt Anna  "})
+	a, err := d.liesTeilen(z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Text != "Morgens ist…" || a.Tol != 3 || a.Von != "2026-10-05" || a.Bis != "2026-10-06" || strings.Contains(a.Anker, `"n"`) || !strings.Contains(a.Anker, `"s":"ueberblick"`) {
+		t.Fatalf("gelesen: %+v", a)
+	}
+	// ohne Tage: vor 20 Uhr der Vortag
+	a, _ = d.liesTeilen(teilZ(t, map[string]any{}))
+	if a.Von != "2026-10-06" || a.Bis != "2026-10-06" || a.Tol != int(e.ToleranzVorgabe.D()/time.Minute) {
+		t.Fatalf("Vortag: %+v", a)
+	}
+	d.e.AnsichtHeuteAbStunde = 10
+	if a, _ = d.liesTeilen(teilZ(t, map[string]any{})); a.Von != "2026-10-07" {
+		t.Fatalf("laufender Tag ab 10 Uhr: %+v", a)
+	}
+	if _, err := d.liesTeilen("%%%"); err == nil || !strings.Contains(err.Error(), "unvollständig") {
+		t.Fatalf("kaputter Link: %v", err)
+	}
+	if _, err := d.liesTeilen(strings.Repeat("e", 301)); err == nil || !strings.Contains(err.Error(), "300 Zeichen") {
+		t.Fatalf("zu lang: %v", err)
+	}
+}
+
+// Regressionstest DOM-XSS über Teilen-Links (02.11.2026): Ein präparierter Filter im Link gelangte über die
+// Teilen-Seite als „/#…“ in die Anwendung. Weiter geht nur der geprüfte Zustand; gültige Filter bleiben erhalten.
+func TestShareLinkDropsInjectedState(t *testing.T) {
+	d, _ := teilDienst(t, einstellungen.Vorgaben().Editor)
+	payload := `"><img src=x onerror="document.title='XSS_PROOF'">`
+	z := teilZ(t, map[string]any{
+		"s": "ueberblick", "v": "2026-10-05", "b": `2026-10-06"><img>`, "t": 4, "k": `k"><svg onload=1>`, "x": 1,
+		"m": "<script>", "boese": "<script>alert(1)</script>",
+		"f": []any{
+			map[string]any{"dimension": "bahnhof", "operator": payload, "werte": []string{"Hamburg Hbf"}},
+			map[string]any{"dimension": `bahnhof"><img onerror=x>`, "operator": "ist", "werte": []string{"A"}},
+			map[string]any{"dimension": "bahnhof", "operator": "ist", "werte": []any{map[string]any{"x": 1}}},
+			map[string]any{"dimension": "bahnhof", "operator": "ist", "werte": []string{}},
+			map[string]any{"dimension": "bahnhof", "operator": "ist", "werte": []string{"Köln Hbf"}},
+			map[string]any{"dimension": "stunde", "operator": "ist_nicht", "werte": []any{7, 8}},
+		},
+	})
+	a, err := d.liesTeilen(z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fremd := range []string{"<img", "onerror", "<script", "<svg", "boese", `"m"`, "XSS_PROOF"} {
+		if strings.Contains(a.Anker, fremd) {
+			t.Errorf("Anker enthält %q: %s", fremd, a.Anker)
+		}
+	}
+	want := `{"b":"2026-10-06","f":[{"dimension":"bahnhof","operator":"ist","werte":["Köln Hbf"]},{"dimension":"stunde","operator":"ist_nicht","werte":[7,8]}],"s":"ueberblick","t":4,"v":"2026-10-05","x":1}`
+	if a.Anker != strings.Replace(want, `"b":"2026-10-06",`, "", 1) {
+		t.Errorf("Anker:\n%s\nerwartet:\n%s", a.Anker, strings.Replace(want, `"b":"2026-10-06",`, "", 1))
+	}
+	if len(a.Filter) != 2 || a.Filter[0].Werte[0] != "Köln Hbf" || a.Filter[1].Werte[1] != "8" || a.Bis != a.Von || a.Tol != 4 {
+		t.Errorf("Ansicht: %+v", a)
+	}
+	// die ganze Seite: kein Teil des Angriffs, weder im HTML noch im Ziel der Weiterleitung
+	mux := http.NewServeMux()
+	d.teilenRouten(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/teilen/"+z, nil))
+	for _, fremd := range []string{"onerror", "XSS_PROOF", "<img", "%3Cimg", "boese"} {
+		if strings.Contains(rec.Body.String(), fremd) {
+			t.Errorf("Teilen-Seite enthält %q", fremd)
+		}
+	}
+	if !strings.Contains(rec.Body.String(), "K%C3%B6ln%20Hbf") {
+		t.Errorf("gültiger Filter fehlt im Ziel:\n%s", rec.Body.String())
+	}
+}
+
+func TestZeitraumText(t *testing.T) {
+	for _, f := range [][3]string{{"2026-10-10", "2026-10-10", "10.10.2026"}, {"2026-10-04", "2026-10-10", "4.–10.10.2026"},
+		{"2026-09-28", "2026-10-04", "28.9.–4.10.2026"}, {"2025-12-30", "2026-01-02", "30.12.2025–2.1.2026"}} {
+		if s := zeitraumText(f[0], f[1]); s != f[2] {
+			t.Fatalf("%s bis %s: %q statt %q", f[0], f[1], s, f[2])
+		}
+	}
+}
+
+// Die Teilen-Seite nennt Netzwerken Titel, Beschreibung und Bild unter editor.seo_adresse und führt in die Ansicht;
+// das Bild ist ein PNG in 1200 × 630, beim zweiten Abruf aus dem Speicher.
+func TestTeilenSeiteUndBild(t *testing.T) {
+	e := einstellungen.Vorgaben().Editor
+	e.SeoAdresse, e.AnsichtName, e.TeilenCacheAlt = "https://fahrtenschreiber.test", "Verkehrsschreiber", einstellungen.Dauer(time.Hour)
+	d, l := teilDienst(t, e)
+	mux := http.NewServeMux()
+	d.teilenRouten(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	z := teilZ(t, map[string]any{"s": "ueberblick", "v": "2026-10-05", "b": "2026-10-05", "t": 5,
+		"f": []Filter{{Dimension: "gemeinde", Operator: "ist", Werte: []string{"Köln"}}}, "n": "<b>Pendeln</b> lohnt sich"})
+	hole := func(pfad string) (*http.Response, []byte) {
+		r, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Get(srv.URL + pfad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		return r, b
+	}
+	r, b := hole("/teilen/" + z)
+	seite := string(b)
+	for _, teil := range []string{`og:image" content="https://fahrtenschreiber.test/teilen/` + z + `/vorschau.png"`, `<title>Köln: 93,4 % pünktlich · 5.10.2026 · Verkehrsschreiber</title>`,
+		"9 von 10 Halten waren pünktlich (93,4 % höchstens fünf Minuten nach Fahrplan). Lass die Daten sprechen.", "&lt;b&gt;Pendeln&lt;/b&gt;", `rel="canonical" href="https://fahrtenschreiber.test/teilen/`, "noindex", `location.replace("/#`} {
+		if !strings.Contains(seite, teil) {
+			t.Fatalf("Seite ohne %q:\n%s", teil, seite)
+		}
+	}
+	if r.StatusCode != 200 || strings.Contains(seite, "<b>Pendeln") {
+		t.Fatalf("Status %d", r.StatusCode)
+	}
+	r, b = hole("/teilen/" + z + "/vorschau.png")
+	bild, err := png.Decode(bytes.NewReader(b))
+	if err != nil || r.Header.Get("Content-Type") != "image/png" || bild.Bounds().Dx() != 1200 || bild.Bounds().Dy() != 630 || r.Header.Get("Cache-Control") != "public, max-age=3600" {
+		t.Fatalf("Bild: %v %v %v", err, r.Header, bild)
+	}
+	if datei := os.Getenv("FS_TEILBILD"); datei != "" { // zum Ansehen: FS_TEILBILD=pfad go test -run TestTeilenSeiteUndBild
+		os.WriteFile(datei, b, 0o644)
+	}
+	abfragen := len(l.sqls)
+	if hole("/teilen/" + z + "/vorschau.png"); len(l.sqls) != abfragen {
+		t.Fatalf("zweites Bild nicht aus dem Speicher: %d Abfragen statt %d", len(l.sqls), abfragen)
+	}
+	if r, _ = hole("/teilen/kaputt!"); r.StatusCode != http.StatusFound || r.Header.Get("Location") != "/" {
+		t.Fatalf("kaputter Link: %d %s", r.StatusCode, r.Header.Get("Location"))
+	}
+	if _, b = hole("/robots.txt"); !strings.Contains(string(b), "Sitemap: https://fahrtenschreiber.test/sitemap.xml") {
+		t.Fatalf("robots.txt: %s", b)
+	}
+	if _, b = hole("/sitemap.xml"); !strings.Contains(string(b), "<loc>https://fahrtenschreiber.test/</loc>") || !strings.Contains(string(b), "<lastmod>2026-10-07</lastmod>") {
+		t.Fatalf("sitemap.xml: %s", b)
+	}
+	if r, b = hole("/vorschau.png"); r.StatusCode != 200 || len(b) < 1000 {
+		t.Fatalf("Vorschau der Startseite: %d, %d Byte", r.StatusCode, len(b))
+	}
+}

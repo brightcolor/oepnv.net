@@ -1,0 +1,10 @@
+/fahrtenschreiber
+/fahrtenschreiber.exe
+/daten/
+deploy/.env
+deploy/fahrtenschreiber.toml
+*.seg
+
+.claude/
+.impeccable/
+.env

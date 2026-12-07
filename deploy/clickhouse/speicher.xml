@@ -1,0 +1,10 @@
+<!-- Speicherwächter von ClickHouse. Am 06.10.2026 brach ClickHouse schlichte Lesezugriffe mit
+     „current RSS 5,4 bis 5,7 GiB“ ab (Grenze 5,4 GiB bei 6 GB Container), während der Prozess
+     nachweislich höchstens 1,2 GB belegte (/proc/1/status, cgroup memory.current). Der interne
+     Zähler zählte reservierten, nie berührten Speicher und den Dateicache mit. Die echte Grenze
+     setzt die cgroup (FS_CLICKHOUSE_SPEICHER); der Wächter greift erst beim Doppelten. -->
+<clickhouse>
+    <memory_worker_use_cgroup>false</memory_worker_use_cgroup>
+    <memory_worker_period_ms>100</memory_worker_period_ms>
+    <max_server_memory_usage_to_ram_ratio>2</max_server_memory_usage_to_ram_ratio>
+</clickhouse>

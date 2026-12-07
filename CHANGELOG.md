@@ -1,0 +1,46 @@
+# Changelog
+
+Versionen nach semver: PATCH für Fehlerbehebungen, MINOR für neue Funktionen, MAJOR für Brüche
+in Konfiguration, Datenformat oder API.
+
+## Unveröffentlicht
+
+- Der Quellcode ist öffentlich unter https://github.com/brightcolor/oepnv.net, Lizenz AGPL-3.0 mit zusätzlicher
+  Bedingung nach Abschnitt 7 (b) in `NOTICE`.
+- Die Kopfzeile zeigt „Betrieben mit oepnv.net“ und einen Link „Quellcode“. Die neue Einstellung `editor.quellcode_url`
+  legt fest, wohin der Link zeigt (Vorgabe: dieses Repository).
+- Neu im Repository: `README.md` für Mitwirkende, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`,
+  `INSTANCES.md`, Vorlagen für Issues und Pull Requests und eine CI mit GitHub Actions.
+- Der Modulpfad lautet jetzt `github.com/brightcolor/oepnv.net`.
+
+## 0.1.0 (07.10.2026)
+
+Erste Version mit Nummer. Sie fasst den Stand seit Projektbeginn am 05.10.2026 zusammen.
+
+### Aufzeichnung
+
+- Sammler mit 17 Quellen legt alle Antworten im Rohspeicher ab, mit zstd-Wörterbüchern und
+  Nachverdichtung; Werkzeuge `rohauszug`, `rohbericht`, `woerterbuch`, `nachverdichten`.
+- Verarbeiter schreibt Sollfahrplan (GTFS), Echtzeit (GTFS-RT), IRIS, Meldungen, Sharing (GBFS),
+  Autobahn, DWD-Warnungen, Anlagenstatus, NeTEx-Bahnhöfe und Stammdaten nach ClickHouse;
+  `neuaufbau` setzt eine Quelle zurück, `messbericht` zeigt den Stand der Datenbank.
+
+### Rekonstruktion
+
+- Dienst `auskunft` beantwortet „von A nach B ab T“ mit Soll, realistischem Reisenden und
+  rückblickend bestmöglicher Ankunft; Orte als Name, Adresse, Koordinate oder Halt.
+- Echtzeit fremder Quellen wird über Halte und Zeiten zugeordnet, auf mehreren Kernen
+  (`auskunft.zuordnung_kerne`); fehlende Sollzeiten kommen aus Ersatzquellen.
+- Verspätungskarte mit Strecken auf den Gleisen von OpenStreetMap (Befehl `gleise`) und
+  NINA-Warnungen.
+- Abfrage-Editor für Pünktlichkeit, Verspätung und Ausfälle je Dimension.
+- Speicher der Auskunft verkleinert: geteilte Fahrtinhalte, gestraffte Listen, freier Speicher
+  geht zurück ans System.
+
+### Neu in dieser Version
+
+- Versionsnummer: Befehl `version`, und jeder Dienst schreibt sie beim Start ins Log.
+
+### Behoben
+
+- NINA: Wettlauf beim gleichzeitigen Schreiben der Flächenkarte, gefunden mit `go test -race`.

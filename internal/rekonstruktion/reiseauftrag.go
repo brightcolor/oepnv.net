@@ -1,0 +1,160 @@
+package rekonstruktion
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/brightcolor/oepnv.net/internal/nutzung"
+)
+
+// Reisezeiten als Auftrag: Eine Rechnung läuft unabhängig von der Verbindung, die sie angestoßen hat. Gleiche
+// Anfragen teilen sich einen Auftrag. Die Seite holt die Schritte in Abschnitten von auskunft.reise_zeiten_abschnitt
+// (je Abschnitt eine kurze Antwort, die auch ein puffernder Proxy sofort weitergibt) und setzt mit ab= und auftrag=
+// fort. Bricht die Verbindung ab, rechnet der Auftrag weiter und legt das Ergebnis ab; die nächste Anfrage findet es.
+
+// ErrAusgelastet: es laufen schon auskunft.reise_zeiten_auftraege Rechnungen.
+var ErrAusgelastet = errors.New("ausgelastet")
+
+type reiseAuftrag struct {
+	id     string
+	mu     sync.Mutex
+	zeilen [][]byte // NDJSON-Zeilen ohne Zeilenende; die letzte ist ergebnis oder fehler
+	fertig bool
+	ant    *Reisezeiten
+	err    error
+	ende   time.Time
+	neu    chan struct{} // wird bei jeder neuen Zeile geschlossen und ersetzt
+}
+
+type reiseAuftraege struct {
+	mu sync.Mutex
+	m  map[string]*reiseAuftrag
+	n  int
+}
+
+func (x *reiseAuftrag) zeile(v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.zeilen = append(x.zeilen, b)
+	close(x.neu)
+	x.neu = make(chan struct{})
+}
+
+// stand liefert die Zeilen ab i, ob der Auftrag fertig ist, und den Kanal für die nächste Zeile.
+func (x *reiseAuftrag) stand(i int) ([][]byte, bool, <-chan struct{}) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	i = min(max(i, 0), len(x.zeilen))
+	return x.zeilen[i:], x.fertig, x.neu
+}
+
+func (x *reiseAuftrag) beende(ant *Reisezeiten, err error, f *fehlerAntwort, jetzt time.Time) {
+	if f != nil {
+		x.zeile(f)
+	} else {
+		x.zeile(map[string]any{"ergebnis": ant})
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.fertig, x.ant, x.err, x.ende = true, ant, err, jetzt
+	close(x.neu)
+	x.neu = make(chan struct{})
+}
+
+// warte wartet, bis der Auftrag fertig ist oder ctx endet.
+func (x *reiseAuftrag) warte(ctx context.Context) (*Reisezeiten, error) {
+	for {
+		_, fertig, neu := x.stand(0)
+		if fertig {
+			x.mu.Lock()
+			defer x.mu.Unlock()
+			return x.ant, x.err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-neu:
+		}
+	}
+}
+
+// reiseAuftragFuer findet den laufenden oder kürzlich fertigen Auftrag der Anfrage oder startet einen neuen.
+// neu verlangt einen frischen Auftrag, falls der vorhandene mit einem Fehler endete.
+func (a *Auskunft) reiseAuftragFuer(von, nach string, vonH, bisH int, art string, neu bool, besucher string) (*reiseAuftrag, error) {
+	k := strings.ToLower(strings.TrimSpace(von)) + "|" + strings.ToLower(strings.TrimSpace(nach)) + "|" + strconv.Itoa(vonH) + "|" + strconv.Itoa(bisH) + "|" + art
+	s := &a.auftraege
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m == nil {
+		s.m = map[string]*reiseAuftrag{}
+	}
+	jetzt, laufend := a.jetzt(), 0
+	for schl, x := range s.m {
+		x.mu.Lock()
+		weg := x.fertig && jetzt.Sub(x.ende) > a.e.ReiseZeitenNachlauf.D()
+		if !x.fertig {
+			laufend++
+		}
+		x.mu.Unlock()
+		if weg {
+			delete(s.m, schl)
+		}
+	}
+	if x, ok := s.m[k]; ok {
+		x.mu.Lock()
+		gescheitert := x.fertig && x.err != nil
+		x.mu.Unlock()
+		if !(neu && gescheitert) {
+			return x, nil
+		}
+	}
+	if laufend >= a.e.ReiseZeitenAuftraege {
+		return nil, ErrAusgelastet
+	}
+	s.n++
+	x := &reiseAuftrag{id: strconv.Itoa(s.n), neu: make(chan struct{})}
+	s.m[k] = x
+	go func() {
+		ctx, stop := context.WithTimeout(context.Background(), a.e.ReiseZeitenFrist.D())
+		defer stop()
+		ctx = nutzung.MitBesucher(ctx, besucher) // zählt die Verbindung unter dem Besucher, der sie fragte
+		ant, err := a.Reisezeiten(ctx, von, nach, vonH, bisH, art, func(s ReiseSchritt) { x.zeile(s) })
+		var f *fehlerAntwort
+		if err != nil {
+			_, fa := a.reiseFehler(err, von, nach)
+			f = &fa
+		}
+		x.beende(ant, err, f, a.jetzt())
+	}()
+	return x, nil
+}
+
+// reiseFehler übersetzt einen Fehler der Reisezeiten in Status und Antwort.
+func (a *Auskunft) reiseFehler(err error, von, nach string) (int, fehlerAntwort) {
+	var ein EingabeFehler
+	switch {
+	case errors.As(err, &ein):
+		return 400, fehlerAntwort{err.Error(), "eingabe"}
+	case errors.Is(err, ErrNichtBereit):
+		return 503, fehlerAntwort{err.Error(), "nicht_bereit"}
+	case errors.Is(err, ErrAusgelastet):
+		return 503, fehlerAntwort{fmt.Sprintf("Gerade laufen schon %d Rechnungen gleichzeitig (auskunft.reise_zeiten_auftraege). Etwas später erneut versuchen; schon gerechnete Strecken kommen sofort.", a.e.ReiseZeitenAuftraege), "ausgelastet"}
+	case errors.Is(err, context.DeadlineExceeded):
+		return 503, fehlerAntwort{fmt.Sprintf("Die Rechnung brauchte länger als auskunft.reise_zeiten_frist (%s) und wurde beendet. Erneut anfragen; fertige Tage liegen im Zwischenspeicher, oder ein kleineres Zeitfenster wählen.", a.e.ReiseZeitenFrist.D()), "frist"}
+	case errors.Is(err, context.Canceled):
+		return 503, fehlerAntwort{"Die Anfrage wurde beendet, bevor alle Tage gerechnet waren. Erneut anfragen; fertige Tage liegen im Zwischenspeicher.", "beendet"}
+	default:
+		a.log.Error("Reisezeiten fehlgeschlagen", "von", von, "nach", nach, "fehler", err)
+		return 500, fehlerAntwort{"Die Reisezeiten ließen sich nicht rechnen: " + err.Error() + " Später erneut versuchen; besteht das Problem weiter, das Log des Dienstes auskunft prüfen.", "intern"}
+	}
+}

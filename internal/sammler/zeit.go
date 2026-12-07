@@ -1,0 +1,49 @@
+package sammler
+
+import (
+	"time"
+
+	"github.com/brightcolor/oepnv.net/internal/abruf"
+	"github.com/brightcolor/oepnv.net/internal/einstellungen"
+)
+
+// verzoegerung liefert, wie lange eine einfache Quelle nach einem Neustart bis zum ersten Abruf
+// wartet: bis das Intervall abläuft, das mit dem letzten Erfolg begonnen hat. Eine nie abgerufene
+// URL und die IRIS-Rotation beginnen sofort.
+func verzoegerung(q einstellungen.Quelle, zst map[string]abruf.StromZustand, jetzt time.Time) time.Duration {
+	if q.Art != "einfach" || len(q.URLs) == 0 {
+		return 0
+	}
+	warte := q.Intervall.D()
+	for _, u := range q.URLs {
+		z, ok := zst[u]
+		if !ok || z.LetzterErfolg.IsZero() {
+			return 0
+		}
+		warte = min(warte, max(q.Intervall.D()-jetzt.Sub(z.LetzterErfolg), 0))
+	}
+	return warte
+}
+
+// naechsterLauf liefert den nächsten Zeitpunkt nach jetzt mit der Uhrzeit HH:MM (UTC).
+func naechsterLauf(jetzt time.Time, uhrzeit string) time.Time {
+	u, err := time.Parse("15:04", uhrzeit)
+	if err != nil {
+		u = time.Time{}
+	}
+	jetzt = jetzt.UTC()
+	t := time.Date(jetzt.Year(), jetzt.Month(), jetzt.Day(), u.Hour(), u.Minute(), 0, 0, time.UTC)
+	if !t.After(jetzt) {
+		t = t.AddDate(0, 0, 1)
+	}
+	return t
+}
+
+// gesundheitsIntervall ist das Intervall, an dem /health eine Quelle misst. Mit Minutengrenze
+// wartet eine Quelle planmäßig bis zur nächsten Minute; die Frist ist dann mindestens eine Minute.
+func gesundheitsIntervall(q einstellungen.Quelle) time.Duration {
+	if q.MaxProMinute > 0 {
+		return max(q.Intervall.D(), time.Minute)
+	}
+	return q.Intervall.D()
+}

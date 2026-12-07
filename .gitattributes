@@ -1,0 +1,3 @@
+*.sh text eol=lf
+deploy/systemd/* text eol=lf
+deploy/wachter.beispiel text eol=lf

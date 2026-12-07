@@ -1,0 +1,10 @@
+[Unit]
+Description=Fahrtenschreiber-Wächter: Stand angleichen, Neustartschleifen, Speicher und Statusseiten prüfen
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=@ORDNER@
+ExecStart=/usr/bin/bash @ORDNER@/wachter.sh
+TimeoutStartSec=600

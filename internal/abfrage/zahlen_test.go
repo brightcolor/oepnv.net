@@ -1,0 +1,131 @@
+package abfrage
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/brightcolor/oepnv.net/internal/einstellungen"
+)
+
+// Die Sicht „Zahlen“: je Gattung, Stufen der Verspätung, größte Verspätung, Verlauf und Anlagen; Grenzen und
+// Stufen aus editor.zahlen_* (hier andere Werte als die Vorgabe).
+func TestZahlen(t *testing.T) {
+	e := einstellungen.Vorgaben().Editor
+	e.ZahlenTage, e.ZahlenKlassenMin, e.ZahlenSpitzeMaxMin, e.ZahlenDauerStunden, e.ZahlenBahnhoefe = 3, []int{10, 20}, 300, []int{2, 12}, 1
+	p := func(v float64) *float64 { return &v }
+	jetzt := time.Date(2026, 10, 8, 11, 0, 0, 0, time.UTC).Unix() // wie anlagenDienst
+	d, l := anlagenDienst(t, e,
+		regel{"GROUP BY g", [][]any{
+			{"RE", "Regionalverkehr", uint64(500), uint64(9000), uint64(8000), p(91.5), p(1.2), uint64(400), uint64(3)},
+			{"ICE", "Fernverkehr", uint64(40), uint64(300), uint64(290), p(62.0), p(6.5), uint64(110), uint64(1)}}},
+		regel{"AS k, count()", [][]any{{uint8(0), uint64(80)}, {uint8(3), uint64(2)}}},
+		regel{"argMaxIf(station_name", [][]any{{uint64(7), uint64(120), uint64(30), int64(5400), "ICE", "Köln Hbf", "08:15"}}},
+		regel{"GROUP BY tag ORDER BY tag", [][]any{{"2026-10-07", uint64(100), uint64(900), uint64(800), p(90.0), p(1.5), uint64(2)}}},
+		regel{"count() FROM (SELECT anlage_id", [][]any{{"ELEVATOR", "Köln Hbf", uint64(6)}, {"ELEVATOR", "", uint64(4)}, {"ESCALATOR", "Köln Hbf", uint64(2)}, {"ESCALATOR", "Berlin Hbf", uint64(2)}}},
+		regel{"countIf(verspaetung_s < -@frueh)", [][]any{{"delfi_original_rt", uint64(900), uint64(3), uint64(1)}, {"iris", uint64(50), uint64(0), uint64(0)}}},
+		regel{"GROUP BY quelle, h", [][]any{{"delfi_original_rt", uint8(8), uint64(120)}, {"delfi_original_rt", uint8(9), uint64(80)}, {"iris", uint8(8), uint64(5)}}},
+		regel{"leadInFrame", [][]any{
+			{"a1", "ELEVATOR", "Köln Hbf", "zu Gleis 1", "under maintenance", jetzt - 2*3600, int64(0), uint8(0), false},       // seit 2 h aus
+			{"a2", "ELEVATOR", "Köln Hbf", "zu Gleis 4/5", "not available", jetzt - 30*3600, jetzt - 25*3600, uint8(1), false}, // 5 h, beendet
+			{"a2", "ELEVATOR", "Köln Hbf", "zu Gleis 4/5", "not available", jetzt - 9*3600, jetzt - 8*3600, uint8(1), false},   // 1 h, beendet
+			{"r1", "ESCALATOR", "Berlin Hbf", "zu Gleis 2/3", "", jetzt - 50*3600, int64(0), uint8(0), true}}},                 // stand schon zu Beginn
+	)
+	z, err := d.Zahlen(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if z.Tag != "2026-10-08" || len(z.Gattungen) != 2 || z.Bahnhoefe != 120 || z.Linien != 30 || z.Ausgelassen != 7 {
+		t.Fatalf("Tag: %+v", z)
+	}
+	if z.Groesste == nil || z.Groesste.Minuten != 90 || z.Groesste.Halt != "Köln Hbf" || z.Groesste.Zeit != "08:15" {
+		t.Fatalf("größte Verspätung: %+v", z.Groesste)
+	}
+	tol := z.ToleranzMin
+	if len(z.Klassen) != 4 || z.Klassen[0] != (ZahlenKlasse{0, tol, 80}) || z.Klassen[1] != (ZahlenKlasse{tol, 10, 0}) || z.Klassen[3] != (ZahlenKlasse{20, -1, 2}) {
+		t.Fatalf("Klassen: %+v", z.Klassen)
+	}
+	if len(z.Tage) != 1 || *z.Tage[0].Puenktlichkeit != 90 {
+		t.Fatalf("Tage: %+v", z.Tage)
+	}
+	sql, par := strings.Join(l.sqls, "\n"), fmt.Sprint(l.par)
+	for _, teil := range []string{"verspaetung_s <= 600", "verspaetung_s <= 1200", "@spitze_max", "@zahlen_tage"} {
+		if !strings.Contains(sql, teil) {
+			t.Fatalf("SQL ohne %q:\n%s", teil, sql)
+		}
+	}
+	for _, teil := range []string{"{spitze_max 18000}", "{zahlen_tage 3}"} {
+		if !strings.Contains(par, teil) {
+			t.Fatalf("Parameter ohne %s: %s", teil, par)
+		}
+	}
+
+	if len(z.Quellen) != 2 || z.Quellen[0].Quelle != "delfi_original_rt" || z.Quellen[0].Frueh != 3 || z.Quellen[0].Stunden[8] != 120 || z.Quellen[0].Luecken != 11 { // heute 13 Uhr Ortszeit: nur Stunden 0–12 zählen
+		t.Fatalf("Quellen: %+v", z.Quellen)
+	}
+	a := z.Anlagen
+	if len(a.Typen) != 2 || a.Typen[0].Gesamt != 10 || a.Typen[0].Aus != 1 || a.Typen[1].Mehrzahl != "Rolltreppen" || a.Typen[1].Aus != 1 {
+		t.Fatalf("Typen: %+v", a.Typen)
+	}
+	if a.SeitBeginn != 1 || len(a.SeitStufen) != 3 || a.SeitStufen[0] != (ZahlenStufe{2, 1}) || a.SeitStufen[2] != (ZahlenStufe{0, 0}) {
+		t.Fatalf("seit wann: %+v / %d", a.SeitStufen, a.SeitBeginn)
+	}
+	if a.Beendet != 2 || a.DauerStufen[0] != (ZahlenStufe{2, 1}) || a.DauerStufen[1] != (ZahlenStufe{12, 1}) || *a.DauerMitte != 5 || *a.DauerViertel != 5 {
+		t.Fatalf("Dauer: %+v", a)
+	}
+	if a.Ausfaelle != 4 || a.AnlagenMitAus != 3 || len(a.Bahnhoefe) != 1 || a.Bahnhoefe[0] != (ZahlenOrt{"Köln Hbf", 3, 2, 1, 8}) {
+		t.Fatalf("Bahnhöfe: %+v", a.Bahnhoefe)
+	}
+
+	if _, err := d.Zahlen(context.Background(), "gestern"); err == nil || !strings.Contains(err.Error(), "2026-10-09") {
+		t.Fatalf("kein Datum: %v", err)
+	}
+}
+
+func TestQuantil(t *testing.T) {
+	if quantil(nil, .5) != nil {
+		t.Fatal("ohne Werte nil")
+	}
+	if v := quantil([]float64{4, 1, 3, 2}, .5); *v != 3 {
+		t.Fatalf("Hälfte: %v", *v)
+	}
+	if v := quantil([]float64{4, 1, 3, 2}, .75); *v != 4 {
+		t.Fatalf("drei Viertel: %v", *v)
+	}
+}
+
+// Der Verlauf liest mit editor.verdichten die Tageswerte aus ankunft_tag. Die Abfrage über ankunft brauchte für 60 Tage
+// mehr Speicher als editor.max_speicher (MEMORY_LIMIT_EXCEEDED); ohne die verdichteten Tabellen bleibt sie der Rückweg.
+func TestZahlenVerlaufQuelle(t *testing.T) {
+	p := func(v float64) *float64 { return &v }
+	for _, verdichten := range []bool{true, false} {
+		e := einstellungen.Vorgaben().Editor
+		e.ZahlenTage, e.Verdichten = 7, verdichten
+		d, l := anlagenDienst(t, e,
+			regel{"GROUP BY tag ORDER BY tag", [][]any{{"2026-10-07", uint64(100), uint64(900), uint64(800), p(90.0), p(1.5), uint64(2)}}},
+		)
+		if _, err := d.Zahlen(context.Background(), ""); err != nil {
+			t.Fatal(err)
+		}
+		var verlauf string
+		for _, s := range l.sqls {
+			if strings.Contains(s, "GROUP BY tag ORDER BY tag") {
+				verlauf = s
+			}
+		}
+		if verlauf == "" {
+			t.Fatalf("verdichten=%v: keine Abfrage für den Verlauf in %v", verdichten, l.sqls)
+		}
+		if verdichten && (!strings.Contains(verlauf, "FROM ankunft_tag") || strings.Contains(verlauf, "uniqExact(fahrt)") || !strings.Contains(verlauf, "sum(fahrten_ausgefallen)")) {
+			t.Fatalf("verdichtet: Verlauf soll aus ankunft_tag kommen:\n%s", verlauf)
+		}
+		if !verdichten && (!strings.Contains(verlauf, "FROM ankunft WHERE") || !strings.Contains(verlauf, "uniqExact(fahrt)")) {
+			t.Fatalf("unverdichtet: Verlauf soll aus ankunft kommen:\n%s", verlauf)
+		}
+		if !strings.Contains(fmt.Sprint(l.par), "{zahlen_tage 7}") {
+			t.Fatalf("Parameter: %v", l.par)
+		}
+	}
+}

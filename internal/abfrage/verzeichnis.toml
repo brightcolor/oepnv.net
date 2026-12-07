@@ -1,0 +1,412 @@
+# Verzeichnis des Abfrage-Editors. Ausdrücke nutzen nur Spalten der Tabelle ankunft.
+# Grundmenge: Halte mit Echtzeit (echtzeit = 1); ausgefallene und ausgelassene zählen als unpünktlich.
+# ausdruck_verdichtet: dieselbe Kennzahl über ankunft_linie und ankunft_bahnhof (Zählwerte und Verteilung je Minute).
+# spalten: Spalten, die eine Dimension liest; danach wählt /erkunden die kleinste passende Tabelle.
+
+[[kennzahl]]
+schluessel = "puenktlichkeit"
+name = "Pünktlichkeit"
+einheit = "%"
+hoeher_besser = true
+erklaerung = "Anteil der Halte mit Echtzeit, die höchstens um die Toleranz verspätet erreicht wurden. Ausfälle zählen als unpünktlich."
+ausdruck = "round(100 * countIf(echtzeit = 1 AND status = 'gefahren' AND verspaetung_s <= @toleranz) / nullIf(countIf(echtzeit = 1), 0), 1)"
+ausdruck_verdichtet = "round(100 * arraySum(arraySlice(sumForEach(verteilung), 1, @toleranz_min + 1)) / nullIf(sum(mit), 0), 1)"
+satz = "{wert} % der Halte höchstens {toleranz} min verspätet"
+
+[[kennzahl]]
+schluessel = "mittel"
+name = "Mittlere Verspätung"
+einheit = "min"
+erklaerung = "Durchschnittliche Verspätung der gefahrenen Halte mit Echtzeit."
+ausdruck = "round(avgIf(verspaetung_s, echtzeit = 1 AND status = 'gefahren') / 60, 1)"
+ausdruck_verdichtet = "round(sum(verspaetung_summe) / nullIf(sum(gefahren), 0) / 60, 1)"
+satz = "im Mittel {wert} min verspätet"
+
+[[kennzahl]]
+schluessel = "p90"
+name = "90-%-Wert"
+einheit = "min"
+erklaerung = "9 von 10 gefahrenen Halten mit Echtzeit waren höchstens so verspätet."
+ausdruck = "round(quantileTDigestIf(0.9)(verspaetung_s, echtzeit = 1 AND status = 'gefahren') / 60, 1)"
+ausdruck_verdichtet = "if(sum(gefahren) = 0, NULL, toFloat64(arrayFirstIndex((x, g) -> x >= g, arrayCumSum(sumForEach(verteilung)), arrayWithConstant(length(sumForEach(verteilung)), 0.9 * sum(gefahren))) - 1))"
+satz = "9 von 10 Halten höchstens {wert} min verspätet"
+
+[[kennzahl]]
+schluessel = "ausfall"
+name = "Ausfallquote"
+einheit = "%"
+erklaerung = "Anteil ausgefallener oder ausgelassener Halte an allen Halten mit Echtzeit."
+ausdruck = "round(100 * countIf(echtzeit = 1 AND status IN ('ausgefallen', 'ausgelassen')) / nullIf(countIf(echtzeit = 1), 0), 1)"
+ausdruck_verdichtet = "round(100 * sum(ausfaelle) / nullIf(sum(mit), 0), 1)"
+satz = "{wert} % der Halte fielen aus"
+
+[[kennzahl]]
+schluessel = "echtzeitanteil"
+name = "Anteil mit Echtzeit"
+einheit = "%"
+hoeher_besser = true
+erklaerung = "Anteil der Halte, für die Echtzeit vorlag. Nur diese fließen in die übrigen Kennzahlen ein."
+ausdruck = "round(100 * countIf(echtzeit = 1) / nullIf(count(), 0), 1)"
+ausdruck_verdichtet = "round(100 * sum(mit) / nullIf(sum(halte), 0), 1)"
+satz = "für {wert} % der Halte gab es Echtzeit"
+
+[[kennzahl]]
+schluessel = "halte"
+name = "Zahl der Halte"
+einheit = ""
+hoeher_besser = true
+erklaerung = "Zahl der Halte im gewählten Ausschnitt, mit und ohne Echtzeit."
+ausdruck = "count()"
+ausdruck_verdichtet = "sum(halte)"
+satz = "{wert} Halte"
+
+[[dimension]]
+schluessel = "tag"
+name = "Tag"
+werte = "liste"
+ausdruck = "toString(tag)"
+spalten = ["tag"]
+sortierung = "wert"
+erklaerung = "Betriebstag."
+
+[[dimension]]
+schluessel = "monat"
+name = "Monat"
+werte = "liste"
+ausdruck = "formatDateTime(tag, '%Y-%m')"
+spalten = ["tag"]
+sortierung = "wert"
+erklaerung = "Monat des Betriebstags, etwa 2026-10."
+
+[[dimension]]
+schluessel = "kalenderwoche"
+name = "Kalenderwoche"
+werte = "liste"
+ausdruck = "concat(toString(toISOYear(tag)), ' KW ', leftPad(toString(toISOWeek(tag)), 2, '0'))"
+spalten = ["tag"]
+sortierung = "wert"
+erklaerung = "Kalenderwoche nach ISO 8601 (Montag bis Sonntag), etwa 2026 KW 41."
+
+[[dimension]]
+schluessel = "stunde"
+name = "Stunde"
+werte = "liste"
+ausdruck = "concat(leftPad(toString(stunde), 2, '0'), ' Uhr')"
+spalten = ["stunde"]
+sortierung = "wert"
+erklaerung = "Stunde der Soll-Ankunft in Ortszeit."
+
+[[dimension]]
+schluessel = "tageszeit"
+name = "Tageszeit"
+werte = "stufen"
+ausdruck = "{tageszeit}"
+spalten = ["stunde"]
+sortierung = "stufen"
+erklaerung = "Abschnitte des Tages nach der Soll-Ankunft (Einstellung editor.tageszeiten)."
+
+[[dimension]]
+schluessel = "wochentag"
+name = "Wochentag"
+werte = "stufen"
+ausdruck = "['Montag','Dienstag','Mittwoch','Donnerstag','Freitag','Samstag','Sonntag'][wochentag]"
+spalten = ["wochentag"]
+stufen = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
+sortierung = "stufen"
+erklaerung = "Wochentag des Betriebstags."
+
+[[dimension]]
+schluessel = "werktag"
+name = "Werktag oder Wochenende"
+werte = "stufen"
+ausdruck = "if(wochentag <= 5, 'Werktag', 'Wochenende')"
+spalten = ["wochentag"]
+stufen = ["Werktag", "Wochenende"]
+sortierung = "stufen"
+erklaerung = "Montag bis Freitag gegen Samstag und Sonntag, nach dem Kalender. Feiertage und Schulferien zeigt die Dimension Tagesart."
+
+[[dimension]]
+schluessel = "tagesart"
+name = "Tagesart"
+werte = "stufen"
+ausdruck = "if(tagesart = '', 'nicht erfasst', tagesart)"
+spalten = ["tagesart"]
+stufen = ["Werktag, Schulzeit", "Werktag, Schulferien", "Samstag", "Sonntag", "Feiertag", "ohne Kalender (Ausland)", "nicht erfasst"]
+sortierung = "stufen"
+erklaerung = "Art des Betriebstags im Bundesland der Station: gesetzlicher Feiertag des Landes, Sonntag, Samstag, Werktag in den Schulferien oder in der Schulzeit (OpenHolidays API, Einstellungen editor.feiertage_url und editor.ferien_url). Feiertage nur für Teile eines Landes zählen nicht."
+
+[[dimension]]
+schluessel = "feiertag"
+name = "Feiertag"
+werte = "liste"
+ausdruck = "multiIf(tagesart = '', 'nicht erfasst', feiertag = '', 'kein Feiertag', feiertag)"
+spalten = ["tagesart", "feiertag"]
+sortierung = "anzahl"
+erklaerung = "Name des gesetzlichen Feiertags im Bundesland der Station, etwa Reformationstag."
+
+[[dimension]]
+schluessel = "ferien"
+name = "Schulferien"
+werte = "liste"
+ausdruck = "multiIf(tagesart = '', 'nicht erfasst', ferien = '', 'keine Ferien', ferien)"
+spalten = ["tagesart", "ferien"]
+sortierung = "anzahl"
+erklaerung = "Schulferien im Bundesland der Station, etwa Herbstferien; auch an Wochenenden und Feiertagen innerhalb der Ferien."
+
+[[dimension]]
+schluessel = "verkehrsmittel"
+name = "Verkehrsmittel"
+werte = "stufen"
+ausdruck = "multiIf(verkehrsmittel = 'zug', 'Zug', verkehrsmittel = 'sbahn', 'S-Bahn', verkehrsmittel = 'stadtbahn', 'U-Bahn, Tram', verkehrsmittel = 'bus', 'Bus', verkehrsmittel = 'faehre', 'Fähre', 'Sonstiges')"
+spalten = ["verkehrsmittel"]
+stufen = ["Zug", "S-Bahn", "U-Bahn, Tram", "Bus", "Fähre", "Sonstiges"]
+sortierung = "stufen"
+erklaerung = "Art des Verkehrsmittels laut Fahrplan."
+
+[[dimension]]
+schluessel = "gattung"
+name = "Gattung"
+werte = "stufen"
+ausdruck = "{gattung}"
+spalten = ["linie", "route_type"]
+sortierung = "stufen"
+erklaerung = "Zuggattung oder Verkehrsmittel aus Linienname und Verkehrsart, etwa ICE, IC, EC, RE, RB, S-Bahn, U-Bahn, Straßenbahn oder Bus. Die Regeln stehen in der Einstellung auskunft.gattungen."
+
+[[dimension]]
+schluessel = "bereich"
+name = "Fern- oder Nahverkehr"
+werte = "stufen"
+ausdruck = "{bereich}"
+spalten = ["linie", "route_type"]
+sortierung = "stufen"
+erklaerung = "Fernverkehr (ICE, IC, EC, Railjet, Nachtzüge, Fernbusse) und Nahverkehr (RE, RB, S-Bahn, U-Bahn, Straßenbahn, Bus, Fähre)."
+
+[[dimension]]
+schluessel = "betreiber"
+name = "Betreiber"
+werte = "liste"
+ausdruck = "{betreiber}"
+spalten = ["betreiber"]
+sortierung = "anzahl"
+erklaerung = "Verkehrsunternehmen laut Fahrplan; editor.betreiber_namen gibt einzelnen einen verständlichen Namen, etwa nahbus Nordwestmecklenburg."
+
+[[dimension]]
+schluessel = "verbund"
+name = "Verkehrsverbund"
+werte = "stufen"
+ausdruck = "{verbund}"
+spalten = ["landkreis"]
+sortierung = "stufen"
+erklaerung = "Verkehrsverbund nach dem Kreis der Station (editor.verbuende). Ein Kreis gehört zu einem Verbund; Gemeinden, die nur einzeln zu einem Verbund gehören, fehlen."
+
+[[dimension]]
+schluessel = "linie"
+name = "Linie"
+werte = "liste"
+ausdruck = "concat(linie, ' · ', betreiber)"
+spalten = ["linie", "betreiber"]
+zusatz = "concat(arrayStringConcat(topK(2)(bundesland), ', '), ' · Richtung ', arrayStringConcat(arraySort(topK(2)(richtung)), ' / '))"
+suche_auch = ["station_name", "gemeinde"]
+suche_zeigen = "station_name"
+suche_orte = 3
+name_ende = " · "
+suche_hinweis = "Linie, Halt oder Ort suchen, etwa „RE Kassel“"
+sortierung = "anzahl"
+erklaerung = "Linienname mit Betreiber laut Fahrplan, etwa RE4 · DB Regio NRW. Gleiche Liniennamen gibt es in vielen Regionen; der Betreiber unterscheidet sie."
+
+[[dimension]]
+schluessel = "zugnummer"
+name = "Zug- oder Fahrtnummer"
+werte = "liste"
+ausdruck = "if(zugnummer = '', 'ohne Nummer', concat(linie, ' ', zugnummer))"
+spalten = ["linie", "zugnummer"]
+zusatz = "concat(arrayStringConcat(topK(1)(betreiber), ''), ' · Richtung ', arrayStringConcat(arraySort(topK(2)(richtung)), ' / '))"
+suche_auch = ["station_name", "gemeinde"]
+suche_zeigen = "station_name"
+suche_orte = 3
+suche_hinweis = "Nummer, Linie, Halt oder Ort suchen, etwa „ICE Fulda“"
+sortierung = "anzahl"
+erklaerung = "Linie mit der Nummer der Fahrt aus dem DELFI-Fahrplan (trip_short_name), etwa „RB6 5431“. Bei Zügen ist das die Zugnummer, bei Bussen und Straßenbahnen die Fahrtnummer des Betreibers. Zeilen, die vor dem 07.10.2026 mit dem gtfs.de-Fahrplan geschrieben wurden, zeigen „ohne Nummer“."
+
+[[dimension]]
+schluessel = "bahnhof"
+name = "Bahnhof oder Halt"
+werte = "liste"
+ausdruck = "station_name"
+spalten = ["station_name"]
+zusatz = "concat(arrayStringConcat(topK(1)(toString(gemeinde)), ''), ' · ', arrayStringConcat(topK(1)(bundesland), ''))"
+zusatz_spalten = ["gemeinde", "bundesland"]
+suche_auch = ["gemeinde"]
+sortierung = "anzahl"
+erklaerung = "Station; Bahnsteige sind zusammengefasst."
+
+[[dimension]]
+schluessel = "richtung"
+name = "Richtung"
+werte = "liste"
+ausdruck = "richtung"
+spalten = ["richtung"]
+sortierung = "anzahl"
+erklaerung = "Ziel der Fahrt laut Fahrplan."
+
+[[dimension]]
+schluessel = "uhrzeit"
+name = "Uhrzeit"
+werte = "liste"
+ausdruck = "concat(leftPad(toString(intDiv(minute, 60)), 2, '0'), ':', leftPad(toString(minute % 60), 2, '0'))"
+spalten = ["minute"]
+sortierung = "wert"
+erklaerung = "Soll-Uhrzeit am Halt (Ortszeit)."
+
+[[dimension]]
+schluessel = "bundesland"
+name = "Bundesland"
+werte = "liste"
+ausdruck = "bundesland"
+spalten = ["bundesland"]
+sortierung = "anzahl"
+erklaerung = "Bundesland der Station, aus der Koordinate und den Landesgrenzen des BKG."
+
+[[dimension]]
+schluessel = "landkreis"
+name = "Kreis oder kreisfreie Stadt"
+werte = "liste"
+ausdruck = "landkreis"
+spalten = ["landkreis"]
+zusatz = "arrayStringConcat(topK(1)(bundesland), '')"
+sortierung = "anzahl"
+erklaerung = "Kreis der Station mit Bezeichnung, etwa „Landkreis Kassel“ oder „Kreisfreie Stadt Kassel“; aus der Koordinate, den Gemeindegrenzen (BKG VG250) und den Kreisnamen (BKG VG1000). Zeilen, die vor dem 08.10.2026 geschrieben wurden, zeigen nichts, bis der Tag neu geschrieben ist."
+
+[[dimension]]
+schluessel = "gemeinde"
+name = "Stadt oder Gemeinde"
+werte = "liste"
+ausdruck = "gemeinde"
+spalten = ["gemeinde"]
+zusatz = "arrayStringConcat(topK(1)(landkreis), '')"
+zusatz_spalten = ["landkreis"]
+sortierung = "anzahl"
+erklaerung = "Gemeinde der Station (BKG VG250). Gleichnamige Gemeinden tragen den Kreis in Klammern, etwa „Neustadt (Landkreis Coburg)“."
+
+[[dimension]]
+schluessel = "wetter"
+name = "Wetterwarnung"
+werte = "stufen"
+ausdruck = "multiIf(wetter = '', 'nicht erfasst', wetter = 'keine', 'keine Warnung', wetter = 'Minor', 'Wetterwarnung', wetter = 'Moderate', 'markante Wetterwarnung', wetter = 'Severe', 'Unwetterwarnung', wetter = 'Extreme', 'extreme Unwetterwarnung', wetter)"
+spalten = ["wetter"]
+stufen = ["keine Warnung", "Wetterwarnung", "markante Wetterwarnung", "Unwetterwarnung", "extreme Unwetterwarnung", "nicht erfasst"]
+sortierung = "stufen"
+erklaerung = "Ernsteste Warnung des Deutschen Wetterdienstes für die Gemeinde der Station zur Soll-Zeit des Halts (Stufen 1 bis 4 nach CAP). Grundlage ist die Aufzeichnung der DWD-Warnungen (editor.wetter_quellen); Updates und Aufhebungen beenden eine Warnung."
+
+[[dimension]]
+schluessel = "wetter_ereignis"
+name = "Wetterereignis"
+werte = "liste"
+ausdruck = "multiIf(wetter = '', 'nicht erfasst', wetter = 'keine', 'keine Warnung', initcapUTF8(wetter_ereignis))"
+spalten = ["wetter", "wetter_ereignis"]
+sortierung = "anzahl"
+erklaerung = "Art der ernstesten DWD-Warnung zur Soll-Zeit, etwa Nebel, Gewitter, Sturmböen oder Glätte."
+
+[[dimension]]
+schluessel = "lage"
+name = "Lage im Laufweg"
+werte = "stufen"
+ausdruck = "multiIf(lage = 'start', 'Start', lage = 'unterwegs', 'unterwegs', lage = 'ziel', 'Ziel', 'nicht erfasst')"
+spalten = ["lage"]
+stufen = ["Start", "unterwegs", "Ziel", "nicht erfasst"]
+sortierung = "stufen"
+erklaerung = "Ob der Halt der erste der Fahrt ist (Start, gezählt wird die Abfahrt), ein Halt unterwegs oder der letzte (Ziel). Zeilen, die vor dem 08.10.2026 geschrieben wurden, zeigen „nicht erfasst“."
+
+[[dimension]]
+schluessel = "status"
+name = "Status des Halts"
+werte = "stufen"
+ausdruck = "multiIf(status = 'gefahren', 'gefahren', status = 'ausgefallen', 'Fahrt ausgefallen', status = 'ausgelassen', 'Halt ausgelassen', status = 'ohne_echtzeit', 'ohne Echtzeit', status = 'ohne_sollzeiten', 'ohne Sollzeiten', status)"
+spalten = ["status"]
+stufen = ["gefahren", "Fahrt ausgefallen", "Halt ausgelassen", "ohne Echtzeit", "ohne Sollzeiten"]
+sortierung = "stufen"
+erklaerung = "Was mit dem Halt geschah: gefahren, ganze Fahrt ausgefallen, nur dieser Halt ausgelassen, keine Echtzeit vorhanden oder Fahrplan ohne verwertbare Sollzeiten."
+
+[[dimension]]
+schluessel = "verspaetungsklasse"
+name = "Verspätungsklasse"
+werte = "stufen"
+ausdruck = "{verspaetungsklasse}"
+spalten = ["echtzeit", "status", "verspaetung_s"]
+sortierung = "stufen"
+erklaerung = "Verspätung am Halt in Klassen (Einstellung editor.verspaetungsklassen); dazu Ausfall und ohne Echtzeit. Die Obergrenze gehört zur Klasse."
+
+[[dimension]]
+schluessel = "vorlaufklasse"
+name = "Vorlauf der Meldung"
+werte = "stufen"
+ausdruck = "{vorlaufklasse}"
+spalten = ["echtzeit", "vorlauf_s"]
+sortierung = "stufen"
+erklaerung = "Wie lange vor der Soll-Zeit die Echtzeit erstmals eine Abweichung ab editor.vorlauf_schwelle meldete (Klassen aus editor.vorlaufklassen)."
+
+[[dimension]]
+schluessel = "echtzeit"
+name = "Echtzeit"
+werte = "stufen"
+ausdruck = "if(echtzeit = 1, 'mit Echtzeit', 'ohne Echtzeit')"
+spalten = ["echtzeit"]
+stufen = ["mit Echtzeit", "ohne Echtzeit"]
+sortierung = "stufen"
+erklaerung = "Ob für die Fahrt Echtzeit vorlag."
+
+[[dimension]]
+schluessel = "echtzeitquelle"
+name = "Echtzeitquelle"
+werte = "liste"
+ausdruck = "multiIf(echtzeit = 0, 'ohne Echtzeit', echtzeit_quelle = '', 'nicht erfasst', echtzeit_quelle)"
+spalten = ["echtzeit", "echtzeit_quelle"]
+erklaerung = "Aus welcher Quelle die Echtzeit der Fahrt stammt: delfi_original_rt (DELFI), vbb_rt (VBB), vbn_rt (VBN), gtfsde_rt (gtfs.de), iris (Ist-Zeiten der DB je Bahnhof, vor allem Fernverkehr). Je Fahrt gilt eine Quelle in der Rangfolge auskunft.echtzeit_vorrang. Zeilen, die vor dem 07.10.2026 geschrieben wurden, zeigen „nicht erfasst“."
+
+[[vorlage]]
+schluessel = "linie"
+titel = "Wie pünktlich ist eine Linie?"
+beispiel = "Wie pünktlich war der RE4 an Werktagen?"
+satz = "Wie pünktlich war {filter.linie} je {dimension.0}?"
+erklaerung = "Pünktlichkeit einer Linie, aufgeteilt nach Tageszeit."
+frage = { kennzahl = "puenktlichkeit", dimensionen = ["tageszeit"], filter = [{ dimension = "linie", operator = "ist", werte = [] }] }
+
+[[vorlage]]
+schluessel = "bahnhof"
+titel = "Wie pünktlich ist ein Bahnhof?"
+beispiel = "Wie pünktlich kamen Züge in Kassel-Wilhelmshöhe an?"
+satz = "Wie pünktlich war {filter.bahnhof} je {dimension.0}?"
+erklaerung = "Pünktlichkeit an einem Bahnhof, aufgeteilt nach Verkehrsmittel."
+frage = { kennzahl = "puenktlichkeit", dimensionen = ["verkehrsmittel"], filter = [{ dimension = "bahnhof", operator = "ist", werte = [] }] }
+
+[[vorlage]]
+schluessel = "meinzug"
+titel = "Mein Zug"
+beispiel = "Wie pünktlich war der RE4 um 7:12 ab Kassel?"
+satz = "Wie pünktlich war {filter.linie} ab {filter.bahnhof} um {filter.uhrzeit} je {dimension.0}?"
+erklaerung = "Eine feste Abfahrt an einem Bahnhof über viele Tage."
+frage = { kennzahl = "puenktlichkeit", dimensionen = ["tag"], filter = [{ dimension = "linie", operator = "ist", werte = [] }, { dimension = "bahnhof", operator = "ist", werte = [] }, { dimension = "uhrzeit", operator = "ist", werte = [] }] }
+
+[[vorlage]]
+schluessel = "vergleich"
+titel = "Zwei Linien vergleichen"
+beispiel = "Ist der RE4 pünktlicher als der RE5?"
+satz = "Wie pünktlich waren {filter.linie} je {dimension.0}?"
+erklaerung = "Mehrere Linien nebeneinander."
+frage = { kennzahl = "puenktlichkeit", dimensionen = ["linie"], filter = [{ dimension = "linie", operator = "ist", werte = [] }] }
+
+[[vorlage]]
+schluessel = "schlimmste"
+titel = "Wann ist es am schlimmsten?"
+beispiel = "Zu welcher Stunde an welchem Wochentag gibt es die meisten Verspätungen?"
+satz = "{kennzahl} je {dimension.0} und {dimension.1}"
+erklaerung = "Kreuztabelle aus Stunde und Wochentag."
+frage = { kennzahl = "mittel", dimensionen = ["stunde", "wochentag"], filter = [] }
+
+[[vorlage]]
+schluessel = "frei"
+titel = "Frei kombinieren"
+beispiel = "Pünktlichkeit je Bundesland und Verkehrsmittel"
+satz = "{kennzahl} je {dimensionen}"
+erklaerung = "Kennzahl, mehrere Dimensionen und beliebige Bedingungen."
+frage = { kennzahl = "puenktlichkeit", dimensionen = ["bundesland", "verkehrsmittel"], filter = [] }

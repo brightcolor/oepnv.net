@@ -1,0 +1,16 @@
+<!-- Einstellungen für alle Abfragen (Profil default), nach users.d: weniger Protokoll je Abfrage.
+     Am 14.10.2026 belegten die Systemprotokolle 3,8 GB von 9,3 GB; davon stand allein der Text der Abfragen mit 2,7 GB im
+     query_log, denn die Auskunft und die Verarbeitung senden Abfragen von rund 16 KB zehntausendmal am Tag.
+     - log_queries_cut_to_length: der Text einer Abfrage steht im Protokoll bis zu dieser Länge (Vorgabe 100000)
+     - log_processors_profiles: das Profil je Verarbeitungsschritt (processors_profile_log) wird nicht gebraucht
+     - query_profiler_*: der Stichprobenprofiler füllt trace_log mit Stapeln; ohne Auswertung nur Platz und Rechenzeit -->
+<clickhouse>
+    <profiles>
+        <default>
+            <log_queries_cut_to_length>2000</log_queries_cut_to_length>
+            <log_processors_profiles>0</log_processors_profiles>
+            <query_profiler_real_time_period_ns>0</query_profiler_real_time_period_ns>
+            <query_profiler_cpu_time_period_ns>0</query_profiler_cpu_time_period_ns>
+        </default>
+    </profiles>
+</clickhouse>

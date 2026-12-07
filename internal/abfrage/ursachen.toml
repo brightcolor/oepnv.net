@@ -1,0 +1,235 @@
+# Ursachen von Verspätungen aus IRIS (Meldungstyp d, Feld code). Texte der Codes nach
+# Travel::Status::DE::IRIS (derf). Gruppen fassen die Codes für die Normalansicht in Alltagssprache zusammen;
+# die Reihenfolge der Gruppen ist die Lesereihenfolge bei Gleichstand.
+
+[[gruppe]]
+schluessel = "andere_zuege"
+satz = "standen meist andere Züge im Weg"
+name = "Andere Züge im Weg"
+erklaerung = "Ein Zug davor war zu spät, ein Gegenzug musste abgewartet werden oder ein schnellerer Zug hat überholt. An diesen Stellen ist das Netz voll."
+codes = [43, 44, 45, 46]
+
+[[gruppe]]
+schluessel = "schon_spaet"
+satz = "waren die Züge meist schon verspätet unterwegs"
+name = "Schon verspätet losgefahren"
+erklaerung = "Der Zug kam verspätet aus seiner vorherigen Fahrt, wurde spät bereitgestellt oder kam verspätet aus dem Ausland."
+codes = [24, 25, 39, 47, 48]
+
+[[gruppe]]
+schluessel = "strecke"
+satz = "lag es meist an der Technik an der Strecke"
+name = "Technik an der Strecke"
+erklaerung = "Reparaturen an Gleis, Weichen, Signalen, Oberleitung oder Stellwerk."
+codes = [14, 17, 33, 34, 38, 40, 41, 64]
+
+[[gruppe]]
+schluessel = "bau"
+satz = "bremsten meist Baustellen"
+name = "Baustellen und Sperrungen"
+erklaerung = "Bauarbeiten, Langsamfahrstellen, Umleitungen und gesperrte Strecken."
+codes = [29, 31, 35, 42, 58]
+
+[[gruppe]]
+schluessel = "zug"
+satz = "lag es meist an der Technik am Zug"
+name = "Technik am Zug"
+erklaerung = "Reparaturen am Zug oder an Wagen, Türstörungen und technische Untersuchungen."
+codes = [36, 37, 55, 61, 62, 63]
+
+[[gruppe]]
+schluessel = "fahrgaeste"
+satz = "wurde meist auf Fahrgäste und Anschlüsse gewartet"
+name = "Fahrgäste und Anschlüsse"
+erklaerung = "Warten auf Umsteiger, viel Andrang beim Ein- und Aussteigen, zusätzliche Halte."
+codes = [12, 13, 21, 32, 56, 57]
+
+[[gruppe]]
+schluessel = "aussen"
+satz = "kam meist etwas von außen dazwischen"
+name = "Einwirkung von außen"
+erklaerung = "Personen oder Tiere im Gleis, Polizei- und Notarzteinsätze, Unfälle an Bahnübergängen, Vandalismus."
+codes = [2, 3, 5, 6, 7, 8, 10, 15, 16, 18, 19, 20, 23, 28, 65]
+
+[[gruppe]]
+schluessel = "wetter"
+satz = "spielte meist das Wetter mit"
+name = "Wetter"
+erklaerung = "Unwetter, Sturm, Schnee, Eis und Hochwasser."
+codes = [11, 22, 59, 60, 66]
+
+[[gruppe]]
+schluessel = "personal"
+satz = "fehlte meist Personal"
+name = "Personal und Streik"
+erklaerung = "Kurzfristig fehlendes Personal und Streiks."
+codes = [4, 9]
+
+[[code]]
+nr = 2
+text = "Polizeiliche Ermittlung"
+[[code]]
+nr = 3
+text = "Feuerwehreinsatz neben der Strecke"
+[[code]]
+nr = 4
+text = "Kurzfristiger Personalausfall"
+[[code]]
+nr = 5
+text = "Ärztliche Versorgung eines Fahrgastes"
+[[code]]
+nr = 6
+text = "Betätigen der Notbremse"
+[[code]]
+nr = 7
+text = "Personen im Gleis"
+[[code]]
+nr = 8
+text = "Notarzteinsatz am Gleis"
+[[code]]
+nr = 9
+text = "Streikauswirkungen"
+[[code]]
+nr = 10
+text = "Tiere im Gleis"
+[[code]]
+nr = 11
+text = "Unwetter"
+[[code]]
+nr = 12
+text = "Warten auf ein verspätetes Schiff"
+[[code]]
+nr = 13
+text = "Pass- und Zollkontrolle"
+[[code]]
+nr = 14
+text = "Technische Störung am Bahnhof"
+[[code]]
+nr = 15
+text = "Beeinträchtigung durch Vandalismus"
+[[code]]
+nr = 16
+text = "Entschärfung einer Fliegerbombe"
+[[code]]
+nr = 17
+text = "Beschädigung einer Brücke"
+[[code]]
+nr = 18
+text = "Umgestürzter Baum im Gleis"
+[[code]]
+nr = 19
+text = "Unfall an einem Bahnübergang"
+[[code]]
+nr = 20
+text = "Tiere im Gleis"
+[[code]]
+nr = 21
+text = "Warten auf Fahrgäste aus einem anderen Zug"
+[[code]]
+nr = 22
+text = "Witterungsbedingte Störung"
+[[code]]
+nr = 23
+text = "Feuerwehreinsatz auf Bahngelände"
+[[code]]
+nr = 24
+text = "Verspätung im Ausland"
+[[code]]
+nr = 25
+text = "Warten auf weitere Wagen"
+[[code]]
+nr = 28
+text = "Gegenstände im Gleis"
+[[code]]
+nr = 29
+text = "Ersatzverkehr mit Bus"
+[[code]]
+nr = 31
+text = "Bauarbeiten"
+[[code]]
+nr = 32
+text = "Verzögerung beim Ein- oder Ausstieg"
+[[code]]
+nr = 33
+text = "Reparatur an der Oberleitung"
+[[code]]
+nr = 34
+text = "Reparatur an einem Signal"
+[[code]]
+nr = 35
+text = "Streckensperrung"
+[[code]]
+nr = 36
+text = "Reparatur am Zug"
+[[code]]
+nr = 37
+text = "Reparatur am Wagen"
+[[code]]
+nr = 38
+text = "Reparatur an der Strecke"
+[[code]]
+nr = 39
+text = "Anhängen zusätzlicher Wagen"
+[[code]]
+nr = 40
+text = "Defektes Stellwerk"
+[[code]]
+nr = 41
+text = "Technische Störung an einem Bahnübergang"
+[[code]]
+nr = 42
+text = "Außerplanmäßige Geschwindigkeitsbeschränkung"
+[[code]]
+nr = 43
+text = "Verspätung eines vorausfahrenden Zuges"
+[[code]]
+nr = 44
+text = "Warten auf einen entgegenkommenden Zug"
+[[code]]
+nr = 45
+text = "Überholung durch einen anderen Zug"
+[[code]]
+nr = 46
+text = "Warten auf freie Einfahrt"
+[[code]]
+nr = 47
+text = "Verspätete Bereitstellung des Zuges"
+[[code]]
+nr = 48
+text = "Verspätung aus vorheriger Fahrt"
+[[code]]
+nr = 55
+text = "Technische Störung an einem anderen Zug"
+[[code]]
+nr = 56
+text = "Warten auf Fahrgäste aus einem Bus"
+[[code]]
+nr = 57
+text = "Zusätzlicher Halt zum Ein- und Ausstieg"
+[[code]]
+nr = 58
+text = "Umleitung des Zuges"
+[[code]]
+nr = 59
+text = "Schnee und Eis"
+[[code]]
+nr = 60
+text = "Reduzierte Geschwindigkeit wegen Sturm"
+[[code]]
+nr = 61
+text = "Türstörung"
+[[code]]
+nr = 62
+text = "Behobene technische Störung am Zug"
+[[code]]
+nr = 63
+text = "Technische Untersuchung am Zug"
+[[code]]
+nr = 64
+text = "Weichenstörung"
+[[code]]
+nr = 65
+text = "Erdrutsch"
+[[code]]
+nr = 66
+text = "Hochwasser"

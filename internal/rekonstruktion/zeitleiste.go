@@ -1,0 +1,530 @@
+package rekonstruktion
+
+import (
+	"cmp"
+	"math"
+	"slices"
+	"sync"
+)
+
+const keinWert = math.MinInt16
+
+// Ist als Zeitpunkt: alles, was je bekannt wurde.
+const Ist = math.MaxUint32
+
+// Soll als Zeitpunkt: nichts ist bekannt.
+const Soll = 0
+
+const fahrtAusgefallen = 0x80
+
+// aenderung ist eine Echtzeitangabe zu einem Halt einer Fahrt (8 Byte; 11.10.2026 von 12 Byte verkleinert, damit
+// die Echtzeit von vier Wochen für die Sicht „Reise“ in den Speicher passt).
+type aenderung struct {
+	t      uint16 // Abrufzeit als Schritt seit Zeitleiste.t0 (auskunft.echtzeit_abruf_raster je Schritt)
+	ps     uint16 // Bits 0–11: Position des Halts in der Fahrt; 12–13: Halt-Status (0 planmäßig, 1 ausgelassen, 2 keine Daten); 15: Fahrt ausgefallen
+	an, ab int16  // Verspätung in Sekunden, keinWert = ohne Angabe
+}
+
+const (
+	posMaske      = 0x0fff
+	maxPos        = posMaske
+	ausgefallenPs = 0x8000
+)
+
+func (x aenderung) pos() uint16       { return x.ps & posMaske }
+func (x aenderung) haltStatus() uint8 { return uint8(x.ps>>12) & 3 }
+func (x aenderung) ausgefallen() bool { return x.ps&ausgefallenPs != 0 }
+
+// VorgabeAbrufRaster: so viele Sekunden je Schritt der Abrufzeit, wenn die Einstellung fehlt (Tests).
+const VorgabeAbrufRaster = 3
+
+// Zeitleiste hält die Echtzeit eines Betriebstags: je Fahrt alle Änderungen nach Abrufzeit.
+type Zeitleiste struct {
+	Datum Datum
+
+	mu         sync.RWMutex
+	jeFahrt    map[int32][]aenderung
+	quelleVon  map[int32]string  // je Fahrt die Quelle ihrer Echtzeit
+	rang       map[string]int    // Rangfolge der Quellen (auskunft.echtzeit_vorrang), 0 zuerst
+	stand      map[string]uint32 // je Quelle: höchste geladene Abrufzeit
+	zeilen     int
+	unpassend  int            // Änderungen ohne passende Fahrt oder Position
+	verdraengt map[string]int // je Quelle: Änderungen, die einer Quelle mit höherem Rang weichen
+	ohneHaltJe map[string]int // je Quelle: Änderungen ohne passende Position
+	fremd      map[string]*fremdStand
+	irisIdx    map[irisSchluessel]irisZiel // Fahrten des Tages nach Zugnummer und Soll-Minute (ladeIRIS)
+	irisPlan   *Fahrplan                   // Fahrplan, zu dem irisIdx gehört
+	irisJe     irisErgebnis                // zugeordnete Meldungen aus IRIS
+
+	t0     uint32 // Abrufzeit des Schritts 0: ein Drittel des Fensters vor Mitternacht UTC des Tages
+	raster uint32 // Sekunden je Schritt; das Fenster umfasst 65535 Schritte
+
+	abgeschlossen bool                       // kein Nachladen mehr: Zuordnung und IRIS-Index freigegeben (Abschliessen)
+	zuordnungFest map[string]Zuordnungsstand // Stand der Zuordnung beim Abschließen
+	flach         *flacherTag                // abgeschlossen: alle Änderungen am Stück statt jeFahrt und quelleVon
+}
+
+// flacherTag hält die Änderungen eines abgeschlossenen Tags am Stück: je Fahrt (aufsteigend sortiert) ein Bereich in
+// werte und die Nummer ihrer Quelle. Spart je Fahrt die eigene Liste und den Eintrag in zwei Maps (rund 40 MB je Tag).
+type flacherTag struct {
+	fahrten []int32
+	start   []uint32 // len(fahrten)+1 Grenzen in werte
+	werte   []aenderung
+	quelle  []uint8 // je Fahrt Index in quellen
+	quellen []string
+}
+
+func (fl *flacherTag) finde(f int32) (int, bool) { return slices.BinarySearch(fl.fahrten, f) }
+
+// aenderungen liefert die Änderungen einer Fahrt nach Abrufzeit (Aufruf mit gehaltenem z.mu).
+func (z *Zeitleiste) aenderungen(f int32) []aenderung {
+	if fl := z.flach; fl != nil {
+		if i, ok := fl.finde(f); ok {
+			return fl.werte[fl.start[i]:fl.start[i+1]]
+		}
+		return nil
+	}
+	return z.jeFahrt[f]
+}
+
+// oeffne macht einen flachen Tag wieder änderbar (kommt nur vor, wenn ein abgeschlossener Tag doch Angaben erhält).
+// Aufruf mit gehaltenem z.mu.
+func (z *Zeitleiste) oeffne() {
+	fl := z.flach
+	if fl == nil {
+		return
+	}
+	z.jeFahrt, z.quelleVon = make(map[int32][]aenderung, len(fl.fahrten)), make(map[int32]string, len(fl.fahrten))
+	for i, f := range fl.fahrten {
+		z.jeFahrt[f] = slices.Clone(fl.werte[fl.start[i]:fl.start[i+1]])
+		z.quelleVon[f] = fl.quellen[fl.quelle[i]]
+	}
+	z.flach = nil
+}
+
+func NeueZeitleiste(d Datum) *Zeitleiste { return NeueZeitleisteMit(d, VorgabeAbrufRaster) }
+
+// NeueZeitleisteMit legt die Zeitleiste mit raster Sekunden je Schritt der Abrufzeit an (auskunft.echtzeit_abruf_raster).
+func NeueZeitleisteMit(d Datum, raster int) *Zeitleiste {
+	r := uint32(max(raster, 1))
+	return &Zeitleiste{Datum: d, jeFahrt: map[int32][]aenderung{}, quelleVon: map[int32]string{}, stand: map[string]uint32{},
+		verdraengt: map[string]int{}, ohneHaltJe: map[string]int{}, fremd: map[string]*fremdStand{},
+		raster: r, t0: uint32(max(d.Zeit().Unix()-int64(r)*65535/3, 0))}
+}
+
+// schritt rechnet eine Abrufzeit in den Schritt der Zeitleiste um (abgerundet, am Rand des Fensters gekappt).
+func (z *Zeitleiste) schritt(t uint32) uint16 {
+	if t <= z.t0 {
+		return 0
+	}
+	return uint16(min((t-z.t0)/z.raster, 65535))
+}
+
+// zeit rechnet einen Schritt zurück in die Abrufzeit (Beginn des Schritts).
+func (z *Zeitleiste) zeit(s uint16) uint32 { return z.t0 + uint32(s)*z.raster }
+
+// bisSchritt: alles bis zur Abrufzeit bis (Ist: alles) als Schritt.
+func (z *Zeitleiste) bisSchritt(bis uint32) uint16 {
+	if bis == Ist {
+		return 65535
+	}
+	return z.schritt(bis)
+}
+
+// SetzeVorrang legt die Rangfolge der Quellen fest: je Fahrt gilt die erste Quelle mit Daten. Eine Quelle
+// außerhalb der Liste steht hinter allen anderen.
+func (z *Zeitleiste) SetzeVorrang(quellen []string) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	z.rang = map[string]int{}
+	for i, q := range quellen {
+		z.rang[q] = i
+	}
+}
+
+func (z *Zeitleiste) rangVon(q string) int {
+	if r, ok := z.rang[q]; ok {
+		return r
+	}
+	return len(z.rang)
+}
+
+// QuelleVon liefert die Quelle der Echtzeit einer Fahrt (leer ohne Echtzeit).
+func (z *Zeitleiste) QuelleVon(f int32) string {
+	if z == nil {
+		return ""
+	}
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+	if fl := z.flach; fl != nil {
+		if i, ok := fl.finde(f); ok {
+			return fl.quellen[fl.quelle[i]]
+		}
+		return ""
+	}
+	return z.quelleVon[f]
+}
+
+// FahrtenJeQuelle zählt die Fahrten mit Echtzeit je Quelle.
+func (z *Zeitleiste) FahrtenJeQuelle() map[string]int {
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+	m := map[string]int{}
+	if fl := z.flach; fl != nil {
+		for _, q := range fl.quelle {
+			m[fl.quellen[q]]++
+		}
+		return m
+	}
+	for _, q := range z.quelleVon {
+		m[q]++
+	}
+	return m
+}
+
+// OhneHalt liefert je Quelle die Änderungen ohne passende Position in der Fahrt.
+func (z *Zeitleiste) OhneHalt() map[string]int {
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+	v := make(map[string]int, len(z.ohneHaltJe))
+	for q, n := range z.ohneHaltJe {
+		v[q] = n
+	}
+	return v
+}
+
+// Verdraengt liefert je Quelle die Änderungen, die einer Quelle mit höherem Rang gewichen sind.
+func (z *Zeitleiste) Verdraengt() map[string]int {
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+	v := make(map[string]int, len(z.verdraengt))
+	for q, n := range z.verdraengt {
+		v[q] = n
+	}
+	return v
+}
+
+// Stand liefert je Quelle die höchste geladene Abrufzeit (für das Nachladen).
+func (z *Zeitleiste) Stand(quelle string) uint32 {
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+	return z.stand[quelle]
+}
+
+// Umfang liefert die Zahl der Änderungen und der nicht zuordenbaren Angaben.
+func (z *Zeitleiste) Umfang() (zeilen, unpassend int) {
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+	return z.zeilen, z.unpassend
+}
+
+func verspaetung(zeit, soll int64) int16 {
+	if zeit == 0 {
+		return keinWert
+	}
+	d := zeit - soll
+	return int16(max(min(d, math.MaxInt16), math.MinInt16+1))
+}
+
+// Fuege übernimmt die Änderungen einer Fahrt aus einer Quelle. an und ab sind Unix-Sekunden
+// (0 ohne Angabe), hst ist der Halt-Status, fst der Fahrt-Status (3 = ausgefallen).
+func (z *Zeitleiste) Fuege(p *Fahrplan, quelle string, f int32, seq, t []uint32, an, ab []int64, hst, fst []uint8) {
+	a, e := p.Positionen(f)
+	pos := make([]int32, len(seq))
+	for i := range seq {
+		k, ok := slices.BinarySearch(p.Seq[a:e], seq[i])
+		pos[i] = int32(k)
+		if !ok {
+			pos[i] = -1
+		}
+	}
+	z.FuegePositionen(p, quelle, f, pos, t, an, ab, hst, fst)
+}
+
+// FuegePositionen übernimmt Änderungen mit bekannter Position in der Fahrt (-1: ohne passenden Halt).
+// Hat die Fahrt schon Echtzeit einer Quelle mit höherem Rang, weichen die neuen Angaben; hat sie Echtzeit
+// einer Quelle mit niedrigerem Rang, ersetzen die neuen Angaben diese ganz.
+func (z *Zeitleiste) FuegePositionen(p *Fahrplan, quelle string, f int32, pos []int32, t []uint32, an, ab []int64, hst, fst []uint8) {
+	a, e := p.Positionen(f)
+	basis := z.Datum.Basis(p.Zone)
+	neu := make([]aenderung, 0, len(pos))
+	hoechste := uint32(0)
+	unpassend := 0
+	for i := range pos {
+		hoechste = max(hoechste, t[i])
+		k := pos[i]
+		if k < 0 || k >= e-a {
+			unpassend++
+			continue
+		}
+		if k > maxPos {
+			unpassend++
+			continue
+		}
+		x := aenderung{t: z.schritt(t[i]), ps: uint16(k) | uint16(hst[i]&3)<<12}
+		x.an = verspaetung(an[i], basis+int64(p.An[a+int32(k)]))
+		x.ab = verspaetung(ab[i], basis+int64(p.Ab[a+int32(k)]))
+		if fst[i] == 3 {
+			x.ps |= ausgefallenPs
+		}
+		neu = append(neu, x)
+	}
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	z.oeffne()
+	z.stand[quelle] = max(z.stand[quelle], hoechste)
+	z.unpassend += unpassend
+	z.ohneHaltJe[quelle] += unpassend
+	if bisher, ok := z.quelleVon[f]; ok && bisher != quelle {
+		if z.rangVon(quelle) > z.rangVon(bisher) {
+			z.verdraengt[quelle] += len(neu)
+			return
+		}
+		z.verdraengt[bisher] += len(z.jeFahrt[f])
+		z.zeilen -= len(z.jeFahrt[f])
+		delete(z.jeFahrt, f)
+	}
+	if len(neu) == 0 {
+		return
+	}
+	z.quelleVon[f] = quelle
+	alt := z.jeFahrt[f]
+	vorher := len(alt)
+	alt = append(alt, neu...)
+	// nach Schritt und Position; Angaben im selben Schritt am selben Halt nach ihren Werten, damit dieselben
+	// Daten in jeder Reihenfolge (ClickHouse, parallele Zuordnung) dieselbe Zeitleiste ergeben
+	slices.SortFunc(alt, func(x, y aenderung) int {
+		return cmp.Or(cmp.Compare(x.t, y.t), cmp.Compare(x.pos(), y.pos()), cmp.Compare(x.ps, y.ps), cmp.Compare(x.an, y.an), cmp.Compare(x.ab, y.ab))
+	})
+	alt = slices.Compact(alt) // gleiche Zeilen aus überlappendem Nachladen
+	z.jeFahrt[f] = alt
+	z.zeilen += len(alt) - vorher
+}
+
+// MerkeStand hält fest, bis wohin eine Quelle geladen ist, auch wenn keine Zeilen kamen.
+func (z *Zeitleiste) MerkeStand(quelle string, t uint32) {
+	z.mu.Lock()
+	z.stand[quelle] = max(z.stand[quelle], t)
+	z.mu.Unlock()
+}
+
+// ErsteAbweichung liefert die Abrufzeit der ersten Meldung, nach der die Fahrt an Position pos um mindestens
+// schwelle Sekunden abweicht, der Halt ausgelassen wird oder die Fahrt ausfällt (Vorlauf einer Störung).
+func (z *Zeitleiste) ErsteAbweichung(f int32, pos int, schwelle int16) (uint32, bool) {
+	if z == nil {
+		return 0, false
+	}
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+	for _, x := range z.aenderungen(f) {
+		if x.ausgefallen() {
+			return z.zeit(x.t), true
+		}
+		if int(x.pos()) != pos {
+			continue
+		}
+		if x.haltStatus() == 1 || (x.an != keinWert && (x.an >= schwelle || x.an <= -schwelle)) {
+			return z.zeit(x.t), true
+		}
+	}
+	return 0, false
+}
+
+// HatEchtzeit meldet, ob es zu einer Fahrt überhaupt Echtzeit gibt.
+func (z *Zeitleiste) HatEchtzeit(f int32) bool {
+	if z == nil {
+		return false
+	}
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+	return len(z.aenderungen(f)) > 0
+}
+
+// Lage beschreibt eine Fahrt zu einem Wissensstand: Zeiten je Position (Unix-Sekunden),
+// bediente Halte, Ausfall.
+type Lage struct {
+	An, Ab      []int64
+	Bedient     []bool
+	Ausgefallen bool
+	Echtzeit    bool // mindestens eine Angabe bekannt
+
+	an, ab []int16
+	st     []uint8
+}
+
+func vergroessere[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	return s[:n]
+}
+
+// Lage berechnet die Fahrt f mit allem, was bis zur Abrufzeit bis bekannt war (Soll, Ist oder ein
+// Zeitpunkt). Halte ohne eigene Angabe übernehmen die Verspätung des vorigen Halts, vor der ersten
+// Angabe gilt das Soll. Eine Zeitleiste nil liefert das Soll.
+func (z *Zeitleiste) Lage(p *Fahrplan, f int32, basis int64, bis uint32, l *Lage) {
+	a, e := p.Positionen(f)
+	n := int(e - a)
+	l.An, l.Ab, l.Bedient = vergroessere(l.An, n), vergroessere(l.Ab, n), vergroessere(l.Bedient, n)
+	l.an, l.ab, l.st = vergroessere(l.an, n), vergroessere(l.ab, n), vergroessere(l.st, n)
+	for i := range n {
+		l.an[i], l.ab[i], l.st[i] = keinWert, keinWert, 0
+	}
+	l.Ausgefallen, l.Echtzeit = false, false
+	if z != nil && bis > Soll {
+		z.mu.RLock()
+		grenze := z.bisSchritt(bis)
+		for _, x := range z.aenderungen(f) {
+			if x.t > grenze {
+				break
+			}
+			l.Echtzeit = true
+			l.Ausgefallen = x.ausgefallen()
+			k := x.pos()
+			if int(k) >= n {
+				continue
+			}
+			if x.an != keinWert {
+				l.an[k] = x.an
+			}
+			if x.ab != keinWert {
+				l.ab[k] = x.ab
+			}
+			l.st[k] = x.haltStatus()
+		}
+		z.mu.RUnlock()
+	}
+	// Zeiten laufen entlang der Fahrt vorwärts: Ist-Angaben ergeben vereinzelt eine Ankunft vor der Abfahrt am
+	// vorigen bedienten Halt (etwa eine große Verspätung, die am nächsten Halt fehlt). Unverändert käme die Fahrt
+	// in der Suche scheinbar früher an und zerrisse den Weg (10.10.2026: Hamburg Hbf → Berlin Hbf ohne Ergebnis,
+	// obwohl der ICE 18 fuhr); der Reisende plante dann immer wieder denselben Anschluss.
+	var weiter, zuletzt int64
+	for i := range n {
+		sollAn, sollAb := basis+int64(p.An[a+int32(i)]), basis+int64(p.Ab[a+int32(i)])
+		l.Bedient[i] = l.st[i] != 1
+		if l.st[i] == 2 { // keine Daten: Soll, die Verspätung reicht nicht weiter
+			weiter = 0
+			l.An[i], l.Ab[i] = sollAn, sollAb
+		} else {
+			if l.an[i] != keinWert {
+				weiter = int64(l.an[i])
+			}
+			l.An[i] = sollAn + weiter
+			if l.ab[i] != keinWert {
+				weiter = int64(l.ab[i])
+			}
+			l.Ab[i] = max(sollAb+weiter, l.An[i])
+		}
+		if l.Bedient[i] {
+			l.An[i] = max(l.An[i], zuletzt)
+			l.Ab[i] = max(l.Ab[i], l.An[i])
+			zuletzt = l.Ab[i]
+		}
+	}
+	if l.Ausgefallen {
+		for i := range n {
+			l.Bedient[i] = false
+		}
+	}
+}
+
+// BekanntAb liefert die erste Abrufzeit in (nach, bis], zu der der Halt an Position pos als
+// ausgelassen oder die ganze Fahrt als ausgefallen gemeldet war.
+func (z *Zeitleiste) BekanntAb(f int32, pos int, nach, bis uint32) (uint32, bool) {
+	if z == nil {
+		return 0, false
+	}
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+	von, grenze := z.bisSchritt(nach), z.bisSchritt(bis)
+	for _, x := range z.aenderungen(f) {
+		if x.t <= von {
+			continue
+		}
+		if x.t > grenze {
+			break
+		}
+		if x.ausgefallen() || (int(x.pos()) == pos && x.haltStatus() == 1) {
+			return z.zeit(x.t), true
+		}
+	}
+	return 0, false
+}
+
+// Straffe kürzt die Änderungen je Fahrt auf ihre Länge (beim Anhängen entsteht Reserve); nach dem Laden
+// eines Tages aufgerufen.
+func (z *Zeitleiste) Straffe() {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	if z.flach != nil {
+		return
+	}
+	for f, l := range z.jeFahrt {
+		if cap(l) > len(l) {
+			z.jeFahrt[f] = slices.Clone(l)
+		}
+	}
+}
+
+// Abschliessen gibt frei, was nur zum Nachladen gebraucht wird: den Stand der Zuordnung fremder Quellen (offene Zeilen,
+// abgebildete Halte und Fahrten) und den IRIS-Index. Die Zähler der Zuordnung bleiben für /health. Für Tage, die
+// Aktualisiere nicht mehr nachlädt (vor gestern).
+//
+// Dabei kommen alle Änderungen am Stück in einen flachen Tag (flacherTag), und Angaben, die für ihren Halt nur den
+// vorigen Wert wiederholen, entfallen, sofern auch der Ausfall-Vermerk der Fahrt gegenüber der Angabe davor gleich
+// bleibt: Die Lage ist dann zu jedem Zeitpunkt dieselbe (eine Wiederholung setzt dieselben Werte noch einmal), die
+// erste Abweichung bleibt die erste. Liefert die Zahl der Änderungen davor und danach.
+func (z *Zeitleiste) Abschliessen() (vorher, nachher int) {
+	fest := z.Zuordnung()
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	if z.abgeschlossen {
+		return z.zeilen, z.zeilen
+	}
+	z.zuordnungFest, z.fremd = fest, map[string]*fremdStand{}
+	z.irisIdx, z.irisPlan = nil, nil
+	z.abgeschlossen = true
+	vorher = z.zeilen
+	fl := &flacherTag{fahrten: make([]int32, 0, len(z.jeFahrt))}
+	for f := range z.jeFahrt {
+		fl.fahrten = append(fl.fahrten, f)
+	}
+	slices.Sort(fl.fahrten)
+	fl.start = make([]uint32, 1, len(fl.fahrten)+1)
+	fl.werte = make([]aenderung, 0, z.zeilen)
+	fl.quelle = make([]uint8, len(fl.fahrten))
+	nummer := map[string]uint8{}
+	letzte := map[uint16]aenderung{}
+	for i, f := range fl.fahrten {
+		clear(letzte)
+		var davor aenderung
+		for n, x := range z.jeFahrt[f] {
+			vor, ok := letzte[x.pos()]
+			if ok && n > 0 && vor.ps == x.ps && vor.an == x.an && vor.ab == x.ab && davor.ausgefallen() == x.ausgefallen() {
+				continue
+			}
+			letzte[x.pos()], davor = x, x
+			fl.werte = append(fl.werte, x)
+		}
+		fl.start = append(fl.start, uint32(len(fl.werte)))
+		q := z.quelleVon[f]
+		k, ok := nummer[q]
+		if !ok && len(fl.quellen) < 256 {
+			k = uint8(len(fl.quellen))
+			nummer[q] = k
+			fl.quellen = append(fl.quellen, q)
+		}
+		fl.quelle[i] = k
+	}
+	fl.werte = slices.Clip(fl.werte)
+	z.flach, z.jeFahrt, z.quelleVon = fl, nil, nil
+	z.zeilen = len(fl.werte)
+	return vorher, z.zeilen
+}
+
+// Abgeschlossen meldet, ob Abschliessen schon lief.
+func (z *Zeitleiste) Abgeschlossen() bool {
+	z.mu.RLock()
+	defer z.mu.RUnlock()
+	return z.abgeschlossen
+}

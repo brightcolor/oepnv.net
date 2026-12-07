@@ -1,0 +1,144 @@
+package rekonstruktion
+
+import (
+	"context"
+	"os"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/brightcolor/oepnv.net/internal/datenbank"
+	"github.com/brightcolor/oepnv.net/internal/einstellungen"
+)
+
+func TestOrdneFahrt(t *testing.T) {
+	halte := map[uint64]int32{11: 0, 12: 1, 13: 2, 14: 3}
+	h, s, an, ab, ok := ordneFahrt([]uint32{3, 1, 2, 2, 4}, []uint64{13, 11, 12, 12, 14},
+		[]int32{ohneZeit, 100, ohneZeit, ohneZeit, 400}, []int32{ohneZeit, 110, ohneZeit, ohneZeit, 400}, halte)
+	if !ok || !slices.Equal(h, []int32{0, 1, 2, 3}) || !slices.Equal(s, []uint32{1, 2, 3, 4}) {
+		t.Fatalf("sortiert und ohne Doppel: %v %v %v", h, s, ok)
+	}
+	if an[1] != 206 || an[2] != 303 || ab[2] != 303 || ab[0] != 110 {
+		t.Fatalf("aufgefüllte Zeiten: %v %v", an, ab)
+	}
+	if _, _, _, _, ok := ordneFahrt([]uint32{1, 2}, []uint64{11, 99}, []int32{1, 2}, []int32{1, 2}, halte); ok {
+		t.Fatal("unbekannter Halt verwirft die Fahrt")
+	}
+	if _, _, _, _, ok := ordneFahrt([]uint32{1, 2}, []uint64{11, 12}, []int32{1, ohneZeit}, []int32{1, ohneZeit}, halte); ok {
+		t.Fatal("ohne Zeit am letzten Halt wird verworfen")
+	}
+}
+
+// Läuft nur mit FS_TEST_CLICKHOUSE=host:port und FS_TEST_CLICKHOUSE_PASSWORT (Datenbank fahrtenschreiber_test).
+func TestCHQuelleEcht(t *testing.T) {
+	adresse := os.Getenv("FS_TEST_CLICKHOUSE")
+	if adresse == "" {
+		t.Skip("FS_TEST_CLICKHOUSE nicht gesetzt")
+	}
+	ctx := context.Background()
+	e := einstellungen.Vorgaben().ClickHouse
+	e.Adresse, e.Datenbank = adresse, "fahrtenschreiber_test"
+	ch, err := datenbank.Verbinde(ctx, e, os.Getenv("FS_TEST_CLICKHOUSE_PASSWORT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ch.Schliesse()
+	q, v := "rk_test", "v1"
+	fq, frt := "rk_fremd_gtfs", "rk_fremd_rt" // fremde Quelle mit eigenen IDs
+	for _, tab := range []string{"gtfs_haltestelle", "gtfs_linie", "gtfs_kalender", "gtfs_kalender_ausnahme", "gtfs_fahrt", "gtfs_fahrtinhalt", "gtfs_version", "echtzeit_aenderung", "meldung"} {
+		if err := ch.Loesche(ctx, tab, "quelle IN (?)", []string{q, fq, frt}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tag := time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)
+	z := datenbank.Zeilen{}
+	z.Fuege("gtfs_haltestelle", q, v, "S", "Station", 52.0, 13.0, uint8(1), "", "")
+	z.Fuege("gtfs_haltestelle", q, v, "A", "Anfang", 52.0, 13.0, uint8(0), "S", "1")
+	z.Fuege("gtfs_haltestelle", q, v, "B", "Ende", 52.1, 13.0, uint8(0), "", "")
+	z.Fuege("gtfs_linie", q, v, "L", "ag", "RE9", "", uint16(2))
+	z.Fuege("gtfs_kalender", q, v, "werktags", uint8(0x1f), tag.AddDate(0, 0, -7), tag.AddDate(0, 0, 7))
+	z.Fuege("gtfs_kalender_ausnahme", q, v, "nur", tag, uint8(1))
+	// T1 und T3 teilen einen Inhalt
+	z.Fuege("gtfs_fahrt", q, v, "T1", "L", "werktags", "Ende", "4711", uint8(0), uint64(11))
+	z.Fuege("gtfs_fahrt", q, v, "T2", "L", "nur", "Ende", "", uint8(0), uint64(22))
+	z.Fuege("gtfs_fahrt", q, v, "T3", "L", "werktags", "Ende", "", uint8(0), uint64(11))
+	an, ab := int32(8*3600), int32(8*3600+60)
+	z.Fuege("gtfs_fahrtinhalt", q, uint64(7), uint64(11), uint32(1), "A", &an, &ab)
+	z.Fuege("gtfs_fahrtinhalt", q, uint64(7), uint64(11), uint32(1), "A", &an, &ab) // doppelt vor dem Zusammenführen
+	an2 := int32(8*3600 + 600)
+	z.Fuege("gtfs_fahrtinhalt", q, uint64(7), uint64(11), uint32(2), "B", &an2, (*int32)(nil))
+	z.Fuege("gtfs_fahrtinhalt", q, uint64(7), uint64(22), uint32(1), "A", &an, &ab)
+	z.Fuege("gtfs_fahrtinhalt", q, uint64(7), uint64(22), uint32(2), "B", &an2, &an2)
+	z.Fuege("gtfs_fahrtinhalt", q, uint64(7), uint64(33), uint32(1), "A", &an, &ab) // Inhalt einer anderen Version
+	// T4 eine Stunde später; die fremde Quelle kennt sie als F1 mit Halten X1, X2 (55 m versetzt)
+	z.Fuege("gtfs_fahrt", q, v, "T4", "L", "werktags", "Ende", "", uint8(0), uint64(44))
+	an4, ab4, an42 := an+3600, ab+3600, an2+3600
+	z.Fuege("gtfs_fahrtinhalt", q, uint64(7), uint64(44), uint32(1), "A", &an4, &ab4)
+	z.Fuege("gtfs_fahrtinhalt", q, uint64(7), uint64(44), uint32(2), "B", &an42, &an42)
+	z.Fuege("gtfs_haltestelle", fq, "f1", "X1", "Anfang", 52.0005, 13.0, uint8(0), "", "")
+	z.Fuege("gtfs_haltestelle", fq, "f1", "X2", "Ende", 52.1005, 13.0, uint8(0), "", "")
+	z.Fuege("gtfs_linie", fq, "f1", "FL", "fa", "RE 9", "", uint16(2))
+	z.Fuege("gtfs_fahrt", fq, "f1", "F1", "FL", "x", "", "", uint8(0), uint64(99))
+	z.Fuege("gtfs_fahrtinhalt", fq, uint64(9), uint64(99), uint32(10), "X1", &an4, &ab4)
+	z.Fuege("gtfs_fahrtinhalt", fq, uint64(9), uint64(99), uint32(20), "X2", &an42, &an42)
+	z.Fuege("gtfs_version", fq, "https://fremd.example/gtfs.zip", "f1", tag, "", uint64(1))
+	z.Fuege("gtfs_version", q, "url", v, tag, "", uint64(1))
+	zone, _ := time.LoadLocation("Europe/Berlin")
+	basis := DatumAus(tag).Basis(zone)
+	abgerufen := time.Unix(basis+7*3600, 0).UTC()
+	ist := time.Unix(basis+int64(an2)+180, 0).UTC()
+	feed := abgerufen
+	z.Fuege("echtzeit_aenderung", q, abgerufen, feed, tag, "T1", "L", uint32(2), "B", &ist, (*int32)(nil), (*time.Time)(nil), (*int32)(nil), uint8(0), uint8(0))
+	ist4, verspaetung4 := time.Unix(basis+int64(an42)+120, 0).UTC(), int32(120)
+	z.Fuege("echtzeit_aenderung", frt, abgerufen, feed, tag, "F1", "FL", uint32(20), "X2", &ist4, &verspaetung4, (*time.Time)(nil), (*int32)(nil), uint8(0), uint8(0))
+	z.Fuege("meldung", q, "m1", abgerufen, &abgerufen, (*time.Time)(nil), uint16(1), uint16(2), "Bauarbeiten", "Text", []string{"L"}, []string{}, []string{})
+	for tab, zeilen := range z {
+		if err := ch.Schreibe(ctx, tab, zeilen); err != nil {
+			t.Fatalf("%s: %v", tab, err)
+		}
+	}
+	quelle := CHQuelle{ch}
+	if ver, err := quelle.NeuesteVersion(ctx, q); err != nil || ver != v {
+		t.Fatalf("Version: %q %v", ver, err)
+	}
+	p, err := quelle.LadeFahrplan(ctx, q, v, zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Fahrten) != 4 || len(p.Halte) != 3 || p.Halte[p.HaltNach["A"]].Station != p.HaltNach["S"] || len(p.Aktiv(DatumAus(tag))) != 4 || len(p.Aktiv(DatumAus(tag.AddDate(0, 0, 1)))) != 3 {
+		t.Fatalf("Fahrplan: %d Fahrten, %d Halte, aktiv %d", len(p.Fahrten), len(p.Halte), len(p.Aktiv(DatumAus(tag))))
+	}
+	zl := NeueZeitleiste(DatumAus(tag))
+	plan := Echtzeitplan{Quellen: []Echtzeitquelle{{Name: q, Direkt: true}, {Name: frt, Halte: fq, Fahrten: fq}}}
+	if plan.Regeln, err = vorgabeRegeln(); err != nil {
+		t.Fatal(err)
+	}
+	if err := quelle.LadeEchtzeit(ctx, p, zl, plan); err != nil {
+		t.Fatal(err)
+	}
+	f := int32(slices.IndexFunc(p.Fahrten, func(x Fahrt) bool { return x.ID == "T1" }))
+	var l Lage
+	zl.Lage(p, f, basis, Ist, &l)
+	if !l.Echtzeit || l.An[1] != basis+int64(an2)+180 {
+		t.Fatalf("Echtzeit T1: %v %v", l.Echtzeit, l.An)
+	}
+	if err := quelle.LadeEchtzeit(ctx, p, zl, plan); err != nil {
+		t.Fatal(err)
+	}
+	sf, err := quelle.SollFahrten(ctx, fq, []string{"RE 9"}, func(f *FremdeFahrt) bool { return erstesAb(f) == ab4 })
+	if err != nil || len(sf) != 1 || len(sf[0].Halte) != 2 || sf[0].Halte[1].StopID != "X2" || sf[0].Linie != "RE 9" {
+		t.Fatalf("Sollfahrten: %+v %v", sf, err)
+	}
+	if n, _ := zl.Umfang(); n != 2 {
+		t.Fatalf("Nachladen verdoppelt: %d", n)
+	}
+	f4 := int32(slices.IndexFunc(p.Fahrten, func(x Fahrt) bool { return x.ID == "T4" }))
+	zl.Lage(p, f4, basis, Ist, &l)
+	if zl.QuelleVon(f4) != frt || !l.Echtzeit || l.An[1] != basis+int64(an42)+120 || zl.Zuordnung()[frt].Zugeordnet != 1 {
+		t.Fatalf("fremde Echtzeit T4: Quelle %q, %v %v, Zuordnung %+v", zl.QuelleVon(f4), l.Echtzeit, l.An, zl.Zuordnung())
+	}
+	m, err := quelle.Meldungen(ctx, []string{q}, []string{"T1"}, []string{"L"}, abgerufen, abgerufen.Add(time.Hour))
+	if err != nil || len(m) != 1 || m[0].Kopf != "Bauarbeiten" {
+		t.Fatalf("Meldungen: %v %v", m, err)
+	}
+}

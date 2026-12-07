@@ -1,0 +1,357 @@
+package abfrage
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"math"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+)
+
+// Teilen: Ein Link /teilen/{z} trägt die Ansicht der Anwendung (den Zustand aus dem Anker, als base64url-JSON) und
+// einen eigenen Text (Feld "n"). Die Seite dahinter nennt Suchmaschinen und Netzwerken Titel, Beschreibung und das
+// Vorschaubild /teilen/{z}/vorschau.png und führt Menschen gleich in die Ansicht. Den Anker selbst bekommen Server
+// nie zu sehen, deshalb steht die Ansicht im Pfad.
+
+// teilAnsicht ist die gelesene Ansicht eines Teilen-Links.
+type teilAnsicht struct {
+	Anker  string   // Zustand für die Anwendung (JSON ohne den eigenen Text)
+	Von    string   // Zeitraum (JJJJ-MM-TT)
+	Bis    string   //
+	Filter []Filter //
+	Tol    int      // pünktlich bis (Minuten)
+	Text   string   // eigener Text, bereinigt und gekürzt
+}
+
+// liesTeilen liest z (base64url ohne Auffüllung) und ergänzt fehlende Tage wie die Anwendung: ab
+// editor.ansicht_heute_ab_stunde der laufende Tag, sonst der Vortag.
+func (d *Dienst) liesTeilen(z string) (teilAnsicht, error) {
+	var t teilAnsicht
+	if len(z) > d.e.TeilenMaxLaenge {
+		return t, eingabe("Der Link ist länger als %d Zeichen (editor.teilen_max_laenge). Die Ansicht neu teilen, mit kürzerem Text.", d.e.TeilenMaxLaenge)
+	}
+	roh, err := base64.RawURLEncoding.DecodeString(z)
+	if err != nil {
+		return t, eingabe("Der Link ist unvollständig. Die Ansicht in der Anwendung neu teilen.")
+	}
+	var felder map[string]json.RawMessage
+	if err := json.Unmarshal(roh, &felder); err != nil {
+		return t, eingabe("Der Link enthält keine lesbare Ansicht. Die Ansicht in der Anwendung neu teilen.")
+	}
+	var text string
+	json.Unmarshal(felder["n"], &text)
+	// nur geprüfte Felder gehen weiter an die Anwendung und in die Abfrage (share_check.go)
+	state, filters := cleanShareState(felder)
+	t.Filter = filters
+	t.Von, _ = state["v"].(string)
+	t.Bis, _ = state["b"].(string)
+	t.Tol, _ = state["t"].(int)
+	anker, _ := json.Marshal(state)
+	t.Anker = string(anker)
+	t.Text = bereinigeText(text, d.e.TeilenTextMax)
+	zone := mustZone(d.e.Zeitzone)
+	if _, err := time.Parse(time.DateOnly, t.Von); err != nil {
+		jetzt := d.jetzt().In(zone)
+		tag := jetzt.AddDate(0, 0, -1)
+		if jetzt.Hour() >= d.e.AnsichtHeuteAbStunde {
+			tag = jetzt
+		}
+		t.Von, t.Bis = tag.Format(time.DateOnly), tag.Format(time.DateOnly)
+	}
+	if _, err := time.Parse(time.DateOnly, t.Bis); err != nil {
+		t.Bis = t.Von
+	}
+	if t.Tol <= 0 {
+		t.Tol = int(d.e.ToleranzVorgabe.D() / time.Minute)
+	}
+	return t, nil
+}
+
+// bereinigeText entfernt Steuerzeichen, fasst Leerraum zusammen und kürzt auf max Zeichen (mit „…“).
+func bereinigeText(s string, max int) string {
+	s = strings.Join(strings.FieldsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }), " ")
+	if r := []rune(s); len(r) > max {
+		if max <= 1 {
+			return ""
+		}
+		s = strings.TrimSpace(string(r[:max-1])) + "…"
+	}
+	return s
+}
+
+// teilKarte ist der Inhalt des Vorschaubilds und der Beschreibung.
+type teilKarte struct {
+	Ort, Zeitraum, Satz, Text string
+	Anteil                    string   // Zahl am Satzanfang („9 von 10“), farbig im Bild
+	Wert                      *float64 // Pünktlichkeit in %
+	Halte                     uint64   // Halte mit Echtzeit, auf denen der Wert beruht
+	Genauer                   string   // Prozent und Toleranz („85,0 % höchstens fünf Minuten nach Fahrplan“)
+	Orte                      []Ort    // Punktkarte
+	Markiert                  string   // Gemeinde oder Bahnhof der Ansicht
+	Frisch                    bool     // der Zeitraum reicht bis heute
+}
+
+var zahlwort = []string{"null", "eine", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun", "zehn", "elf", "zwölf"}
+
+func minutenWort(m int) string {
+	if m == 1 {
+		return "eine Minute"
+	}
+	if m < len(zahlwort) {
+		return zahlwort[m] + " Minuten"
+	}
+	return fmt.Sprintf("%d Minuten", m)
+}
+
+// zeitraumText: „10.10.2026“, „4.–10.10.2026“, „28.09.–4.10.2026“ oder über ein Jahresende mit beiden Jahren.
+func zeitraumText(von, bis string) string {
+	a, _ := time.Parse(time.DateOnly, von)
+	b, _ := time.Parse(time.DateOnly, bis)
+	switch {
+	case von == bis:
+		return b.Format("2.1.2006")
+	case a.Year() != b.Year():
+		return a.Format("2.1.2006") + "–" + b.Format("2.1.2006")
+	case a.Month() == b.Month():
+		return a.Format("2.") + "–" + b.Format("2.1.2006")
+	}
+	return a.Format("2.1.") + "–" + b.Format("2.1.2006")
+}
+
+func (d *Dienst) teilKarte(ctx context.Context, t teilAnsicht) (teilKarte, error) {
+	k := teilKarte{Zeitraum: zeitraumText(t.Von, t.Bis), Text: t.Text}
+	heute := d.jetzt().In(mustZone(d.e.Zeitzone)).Format(time.DateOnly)
+	k.Frisch = t.Bis >= heute
+	var orte []string
+	var rest []Filter
+	for _, f := range t.Filter {
+		gebiet := slices.Contains(d.e.AnsichtLinienBei, f.Dimension) && !slices.Contains(d.e.TeilenOrtDimensionen, f.Dimension)
+		if gebiet && f.Operator == "ist" && len(f.Werte) > 0 {
+			orte = append(orte, f.Werte[0]) // ein Gebiet nennt das Bild, die Punktkarte zeigt seine Orte
+		}
+		if !slices.Contains(d.e.TeilenOrtDimensionen, f.Dimension) {
+			rest = append(rest, f)
+			continue
+		}
+		if f.Operator != "ist" || len(f.Werte) == 0 {
+			continue
+		}
+		name := f.Werte[0]
+		if f.Dimension == "linie" {
+			name = "Linie " + strings.Split(name, " · ")[0]
+		}
+		orte = append(orte, name)
+		if f.Dimension == "gemeinde" || f.Dimension == "bahnhof" {
+			k.Markiert = f.Werte[0]
+		}
+	}
+	k.Ort = strings.Join(orte, " · ")
+	if k.Ort == "" {
+		k.Ort = "ganz Deutschland"
+	}
+	var a *Antwort
+	err := d.nebeneinander(ctx, []func(context.Context) error{
+		func(ctx context.Context) error {
+			var err error
+			a, err = d.Frage(ctx, Frage{Kennzahl: "puenktlichkeit", ToleranzMin: t.Tol, Von: t.Von, Bis: t.Bis, Filter: t.Filter})
+			return err
+		},
+		func(ctx context.Context) error {
+			var err error
+			k.Orte, err = d.Orte(ctx, Kartenfrage{Von: t.Von, Bis: t.Bis, ToleranzMin: t.Tol, Filter: rest})
+			return err
+		},
+	})
+	if err != nil {
+		return k, err
+	}
+	if a.Gesamt != nil && a.Gesamt.Wert != nil {
+		k.Wert, k.Halte = a.Gesamt.Wert, a.Gesamt.MitEchtzeit
+	}
+	wer := "Halten"
+	if len(t.Filter) == 0 {
+		wer = "Bussen und Bahnen"
+	}
+	if k.Wert == nil {
+		k.Satz = "Für diese Auswahl liegen im Zeitraum keine Halte mit Echtzeit vor."
+	} else {
+		k.Anteil = fmt.Sprintf("%d von 10", int(math.Round(*k.Wert/10)))
+		k.Satz = fmt.Sprintf("%s waren pünktlich.", wer)
+		k.Genauer = fmt.Sprintf("%s %% höchstens %s nach Fahrplan", deutsch(*k.Wert, 1), minutenWort(t.Tol))
+	}
+	return k, nil
+}
+
+// beschreibung: ein Satz für Suchmaschinen und Netzwerke, der eigene Text zuerst, am Ende der Leitsatz
+// (editor.seo_motto).
+func (k teilKarte) beschreibung(name, motto string) string {
+	zahl := k.Satz
+	if k.Anteil != "" {
+		zahl = fmt.Sprintf("%s %s (%s).", k.Anteil, strings.TrimSuffix(k.Satz, "."), k.Genauer)
+	}
+	s := fmt.Sprintf("%s, %s: %s %s Jede Fahrt aufgezeichnet von %s.", k.Zeitraum, k.Ort, zahl, motto, name)
+	if k.Text != "" {
+		s = "„" + k.Text + "“ " + s
+	}
+	return s
+}
+
+// teilSpeicher hält fertige Vorschaubilder (editor.teilen_bilder) bis zu ihrem Ablauf; ist er voll, fallen die
+// ältesten zuerst heraus.
+type teilSpeicher struct {
+	mu    sync.Mutex
+	bild  map[string]teilBild
+	reihe []string
+}
+
+type teilBild struct {
+	png []byte
+	bis time.Time
+}
+
+func (s *teilSpeicher) hole(z string, jetzt time.Time) []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b, ok := s.bild[z]; ok && jetzt.Before(b.bis) {
+		return b.png
+	}
+	return nil
+}
+
+func (s *teilSpeicher) lege(z string, png []byte, bis time.Time, max int) {
+	if max <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.bild == nil {
+		s.bild = map[string]teilBild{}
+	}
+	if _, da := s.bild[z]; !da {
+		s.reihe = append(s.reihe, z)
+	}
+	s.bild[z] = teilBild{png, bis}
+	for len(s.reihe) > max {
+		delete(s.bild, s.reihe[0])
+		s.reihe = s.reihe[1:]
+	}
+}
+
+var teilSeite = template.Must(template.New("teilen").Parse(`<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Titel}}</title>
+<meta name="description" content="{{.Beschreibung}}">
+<meta name="robots" content="noindex, follow">
+<link rel="canonical" href="{{.Adresse}}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="{{.Name}}">
+<meta property="og:locale" content="de_DE">
+<meta property="og:title" content="{{.Titel}}">
+<meta property="og:description" content="{{.Beschreibung}}">
+<meta property="og:url" content="{{.Adresse}}">
+<meta property="og:image" content="{{.Bild}}">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="{{.Beschreibung}}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="{{.Titel}}">
+<meta name="twitter:description" content="{{.Beschreibung}}">
+<meta name="twitter:image" content="{{.Bild}}">
+<meta http-equiv="refresh" content="0; url={{.Ziel}}">
+<script>location.replace({{.Ziel}});</script>
+</head>
+<body style="font-family: system-ui, sans-serif; margin: 40px">
+<h1>{{.Titel}}</h1>
+<p>{{.Beschreibung}}</p>
+<p><a href="{{.Ziel}}">Zur Ansicht in {{.Name}}</a></p>
+</body>
+</html>
+`))
+
+// teilenRouten: Seite und Vorschaubild eines Teilen-Links, Vorschaubild der Startseite, robots.txt und Sitemap.
+func (d *Dienst) teilenRouten(mux *http.ServeMux) {
+	mux.HandleFunc("GET /teilen/{z}", func(w http.ResponseWriter, r *http.Request) {
+		z := r.PathValue("z")
+		t, err := d.liesTeilen(z)
+		if err != nil {
+			http.Redirect(w, r, "/", http.StatusFound) // ein kaputter Link führt wenigstens in die Anwendung
+			return
+		}
+		k, err := d.teilKarte(r.Context(), t)
+		if err != nil {
+			k = teilKarte{Zeitraum: zeitraumText(t.Von, t.Bis), Text: t.Text, Satz: "Pünktlichkeit von Bus und Bahn."}
+		}
+		titel := strings.Join(slices.DeleteFunc([]string{k.Ort, k.Zeitraum, d.e.AnsichtName}, func(s string) bool { return s == "" }), " · ")
+		if k.Anteil != "" {
+			titel = fmt.Sprintf("%s: %s %% pünktlich · %s · %s", k.Ort, deutsch(*k.Wert, 1), k.Zeitraum, d.e.AnsichtName)
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		teilSeite.Execute(w, map[string]string{
+			"Titel": titel, "Beschreibung": k.beschreibung(d.e.AnsichtName, d.e.SeoMotto), "Name": d.e.AnsichtName,
+			"Adresse": d.e.SeoAdresse + "/teilen/" + z, "Bild": d.e.SeoAdresse + "/teilen/" + z + "/vorschau.png",
+			"Ziel": "/#" + url.PathEscape(t.Anker),
+		})
+	})
+	mux.HandleFunc("GET /teilen/{z}/vorschau.png", func(w http.ResponseWriter, r *http.Request) {
+		d.vorschauHTTP(w, r, r.PathValue("z"))
+	})
+	// Vorschaubild der Startseite: der Tag, den die Anwendung beim Öffnen zeigt, für ganz Deutschland
+	mux.HandleFunc("GET /vorschau.png", func(w http.ResponseWriter, r *http.Request) {
+		d.vorschauHTTP(w, r, base64.RawURLEncoding.EncodeToString([]byte("{}")))
+	})
+	mux.HandleFunc("GET /robots.txt", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprintf(w, "User-agent: *\nAllow: /\n\nSitemap: %s/sitemap.xml\n", d.e.SeoAdresse)
+	})
+	mux.HandleFunc("GET /sitemap.xml", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>`+"\n"+`<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">`+"\n"+
+			"  <url><loc>%s/</loc><lastmod>%s</lastmod><changefreq>daily</changefreq></url>\n</urlset>\n",
+			template.HTMLEscapeString(d.e.SeoAdresse), d.jetzt().In(mustZone(d.e.Zeitzone)).Format(time.DateOnly))
+	})
+}
+
+func (d *Dienst) vorschauHTTP(w http.ResponseWriter, r *http.Request, z string) {
+	t, err := d.liesTeilen(z)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	// ohne eigenen Zeitraum im Link hängt das Bild am Tag, den die Anwendung gerade zeigt
+	schluessel := z + "|" + t.Von + "|" + t.Bis
+	alter := d.e.TeilenCacheAlt.D()
+	if t.Bis >= d.jetzt().In(mustZone(d.e.Zeitzone)).Format(time.DateOnly) {
+		alter = d.e.TeilenCacheFrisch.D()
+	}
+	b := d.teilBilder.hole(schluessel, d.jetzt())
+	if b == nil {
+		k, err := d.teilKarte(r.Context(), t)
+		if err != nil {
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, "Die Zahlen für das Vorschaubild ließen sich gerade nicht laden. In einer Minute erneut versuchen.", http.StatusServiceUnavailable)
+			return
+		}
+		b, err = zeichneTeilbild(k, d.e.AnsichtName, strings.TrimPrefix(strings.TrimPrefix(d.e.SeoAdresse, "https://"), "http://"), d.e.SeoMotto, d.e.AnsichtGutAb, d.e.AnsichtMittelAb)
+		if err != nil {
+			http.Error(w, "Das Vorschaubild ließ sich nicht zeichnen. Später erneut versuchen.", http.StatusInternalServerError)
+			return
+		}
+		d.teilBilder.lege(schluessel, b, d.jetzt().Add(alter), d.e.TeilenBilder)
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", int(alter.Seconds())))
+	w.Write(b)
+}

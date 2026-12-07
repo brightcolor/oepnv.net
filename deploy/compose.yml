@@ -1,0 +1,120 @@
+# GOMEMLIMIT jedes Dienstes liegt bei rund 80 % von mem_limit: der Verarbeiter wurde am 17.10.2026 mit 3500 MiB bei 4 GiB
+# vom Kernel beendet (4,2 GB belegt). Wächter und Ausrollen: wachter.sh, ausrollen.sh.
+services:
+  sammler:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: fahrtenschreiber:lokal
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ${FS_DATEN:-/srv/fahrtenschreiber/daten}:/daten
+      - ./fahrtenschreiber.toml:/konfig/fahrtenschreiber.toml:ro
+    # Antwort-Abgleich: je Strom die vorige und die aktuelle Antwort (DELFI je 50 MB) im Arbeitsspeicher
+    # statt auf der Platte (rohspeicher.antwort_arbeit_pfad); zählt zu mem_limit
+    tmpfs:
+      - /arbeit:size=${FS_ANTWORT_ARBEIT:-512m},mode=1777
+    ports:
+      # Statusseite nur lokal veröffentlichen; Adresse und Port über FS_STATUS
+      - "${FS_STATUS:-127.0.0.1:8080}:8080"
+    # Grenzen, damit andere Dienste auf demselben Host ungestört laufen
+    cpus: ${FS_CPUS:-1}
+    mem_limit: ${FS_SPEICHER:-2g}
+    stop_grace_period: 60s
+
+  clickhouse:
+    image: ${FS_CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:25.8}
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_USER: ${FS_CLICKHOUSE_BENUTZER:-fahrtenschreiber}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORT:?CLICKHOUSE_PASSWORT in .env setzen}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - ${FS_CLICKHOUSE_DATEN:-/srv/fahrtenschreiber/clickhouse}:/var/lib/clickhouse
+      - ./clickhouse/speicher.xml:/etc/clickhouse-server/config.d/speicher.xml:ro
+      - ./clickhouse/protokolle.xml:/etc/clickhouse-server/config.d/protokolle.xml:ro
+      - ./clickhouse/profil.xml:/etc/clickhouse-server/users.d/profil.xml:ro
+    ports:
+      # natives Protokoll nur lokal, etwa für einen SSH-Tunnel
+      - "${FS_CLICKHOUSE_PORT:-127.0.0.1:19000}:9000"
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    cpus: ${FS_CLICKHOUSE_CPUS:-1}
+    mem_limit: ${FS_CLICKHOUSE_SPEICHER:-3g}
+    stop_grace_period: 120s
+
+  verarbeiter:
+    image: fahrtenschreiber:lokal
+    restart: unless-stopped
+    command: ["verarbeiter", "-konfig", "/konfig/fahrtenschreiber.toml"]
+    env_file: .env
+    environment:
+      GOMEMLIMIT: ${FS_VERARBEITER_GOMEMLIMIT:-2400MiB}
+    depends_on: [clickhouse]
+    volumes:
+      - ${FS_DATEN:-/srv/fahrtenschreiber/daten}:/daten:ro
+      - ./fahrtenschreiber.toml:/konfig/fahrtenschreiber.toml:ro
+    ports:
+      - "${FS_VERARBEITER_STATUS:-127.0.0.1:8081}:8081"
+    cpus: ${FS_VERARBEITER_CPUS:-1}
+    mem_limit: ${FS_VERARBEITER_SPEICHER:-3g}
+    stop_grace_period: 60s
+
+  auskunft:
+    image: fahrtenschreiber:lokal
+    restart: unless-stopped
+    command: ["auskunft", "-konfig", "/konfig/fahrtenschreiber.toml"]
+    env_file: .env
+    environment:
+      GOMEMLIMIT: ${FS_AUSKUNFT_GOMEMLIMIT:-4800MiB}
+      FS__AUSKUNFT__ADRESSE: "0.0.0.0:8082" # im Container; nach außen nur über ports
+      FS__AUSKUNFT__OEFFENTLICH_ADRESSE: "0.0.0.0:8083" # nur Karte und Editor-Vorschau, für den vorgeschalteten Proxy
+      FS__AUSKUNFT__TAG_DATEIEN: "/tage" # Echtzeit abgeschlossener Tage für einen schnellen Neustart
+    depends_on: [clickhouse]
+    volumes:
+      - ./fahrtenschreiber.toml:/konfig/fahrtenschreiber.toml:ro
+      # Streckendatei des Dienstes gleise (OSM, ODbL); Verzeichnis vorher anlegen, Eigentümer 65532
+      - ${FS_DATEN:-/srv/fahrtenschreiber/daten}/gleise:/gleise:ro
+      # Echtzeit abgeschlossener Tage (auskunft.tag_dateien); Verzeichnis vorher anlegen, Eigentümer 65532
+      - ${FS_DATEN:-/srv/fahrtenschreiber/daten}/tage:/tage
+    ports:
+      - "${FS_AUSKUNFT_STATUS:-127.0.0.1:8082}:8082"
+      - "${FS_AUSKUNFT_OEFFENTLICH:-127.0.0.1:8083}:8083"
+    cpus: ${FS_AUSKUNFT_CPUS:-4} # karte_rechenkerne nutzt bis zu 4 Kerne
+    mem_limit: ${FS_AUSKUNFT_SPEICHER:-6g}
+    stop_grace_period: 30s
+
+  # Strecken der Karte auf den Gleisen von OpenStreetMap: lädt den Auszug (gleise.osm_alter), legt die
+  # Abschnitte des Fahrplans darauf und schreibt die Streckendatei nach /daten/gleise
+  gleise:
+    image: fahrtenschreiber:lokal
+    restart: unless-stopped
+    command: ["gleise", "-konfig", "/konfig/fahrtenschreiber.toml"]
+    env_file: .env
+    environment:
+      GOMEMLIMIT: ${FS_GLEISE_GOMEMLIMIT:-2400MiB}
+    depends_on: [clickhouse]
+    volumes:
+      - ${FS_DATEN:-/srv/fahrtenschreiber/daten}:/daten
+      - ./fahrtenschreiber.toml:/konfig/fahrtenschreiber.toml:ro
+    cpus: ${FS_GLEISE_CPUS:-2}
+    mem_limit: ${FS_GLEISE_SPEICHER:-3g}
+    stop_grace_period: 30s
+
+  # Busse auf dem Straßennetz von OpenStreetMap: wie gleise, eigenes Netz und eigener Speicher (das Straßennetz
+  # Deutschlands ist viel größer als das Gleisnetz); schreibt nach /daten/gleise/strassen
+  strassen:
+    image: fahrtenschreiber:lokal
+    restart: unless-stopped
+    command: ["gleise", "-netz", "strassen", "-konfig", "/konfig/fahrtenschreiber.toml"]
+    env_file: .env
+    environment:
+      GOMEMLIMIT: ${FS_STRASSEN_GOMEMLIMIT:-9GiB}
+    depends_on: [clickhouse]
+    volumes:
+      - ${FS_DATEN:-/srv/fahrtenschreiber/daten}:/daten
+      - ./fahrtenschreiber.toml:/konfig/fahrtenschreiber.toml:ro
+    cpus: ${FS_STRASSEN_CPUS:-4}
+    mem_limit: ${FS_STRASSEN_SPEICHER:-12g}
+    stop_grace_period: 30s

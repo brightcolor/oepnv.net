@@ -1,0 +1,320 @@
+// Package rekonstruktion beantwortet im Nachhinein, wann man von A nach B angekommen wäre:
+// laut Fahrplan, als realistischer Reisender mit dem damaligen Wissen und rückblickend bestmöglich.
+package rekonstruktion
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Datum ist ein Kalendertag als Zahl der Tage seit dem 01.01.1970.
+type Datum int32
+
+func DatumAus(t time.Time) Datum {
+	j, m, d := t.Date()
+	return Datum(time.Date(j, m, d, 0, 0, 0, 0, time.UTC).Unix() / 86400)
+}
+
+func (d Datum) Zeit() time.Time { return time.Unix(int64(d)*86400, 0).UTC() }
+
+func (d Datum) String() string { return d.Zeit().Format(time.DateOnly) }
+
+// Basis liefert den Bezugspunkt der GTFS-Zeiten eines Betriebstags: Mittag minus 12 Stunden Ortszeit.
+// So bleiben Fahrten an Tagen mit Zeitumstellung richtig.
+func (d Datum) Basis(zone *time.Location) int64 {
+	j, m, t := d.Zeit().Date()
+	return time.Date(j, m, t, 12, 0, 0, 0, zone).Add(-12 * time.Hour).Unix()
+}
+
+// Halt ist eine Haltestelle, ein Bahnsteig oder eine Station.
+type Halt struct {
+	ID       string
+	Name     string
+	Lat, Lon float64
+	Station  int32 // Index der übergeordneten Station, -1 ohne
+}
+
+type Linie struct {
+	ID        string
+	Name      string
+	Typ       uint16 // route_type
+	Betreiber string // Name aus gtfs_betreiber (agency)
+}
+
+type Fahrt struct {
+	ID       string
+	Linie    int32
+	Ziel     string
+	Nummer   string
+	Kalender int32
+	// OhneSollzeiten: an allen Halten dieselbe Soll-Zeit (Fehler der Quelle); keine Verspätung berechenbar
+	OhneSollzeiten bool
+}
+
+// MarkiereOhneSollzeiten markiert Fahrten mit mindestens mindest Halten, die an allen Halten dieselbe
+// Soll-Zeit haben, und liefert ihre Zahl. mindest 0 schaltet die Prüfung ab.
+func (p *Fahrplan) MarkiereOhneSollzeiten(mindest int) int {
+	n := 0
+	for f := range p.Fahrten {
+		a, e := p.Positionen(int32(f))
+		flach := mindest > 0 && int(e-a) >= mindest
+		for k := a; flach && k < e; k++ {
+			flach = p.An[k] == p.An[a] && p.Ab[k] == p.An[a]
+		}
+		p.Fahrten[f].OhneSollzeiten = flach
+		if flach {
+			n++
+		}
+	}
+	p.ohneSollzeiten = n
+	return n
+}
+
+// OhneSollzeiten liefert die Zahl der Fahrten ohne verwertbare Sollzeiten.
+func (p *Fahrplan) OhneSollzeiten() int { return p.ohneSollzeiten }
+
+// Kalender gibt an, an welchen Tagen eine service_id fährt.
+type Kalender struct {
+	ID       string
+	Tage     uint8 // Bit 0 Montag … Bit 6 Sonntag
+	Von, Bis Datum
+	Plus     []Datum // Ausnahme: fährt zusätzlich
+	Minus    []Datum // Ausnahme: fährt nicht
+}
+
+func (k *Kalender) Aktiv(d Datum) bool {
+	for _, x := range k.Minus {
+		if x == d {
+			return false
+		}
+	}
+	for _, x := range k.Plus {
+		if x == d {
+			return true
+		}
+	}
+	if d < k.Von || d > k.Bis {
+		return false
+	}
+	wochentag := (int(d.Zeit().Weekday()) + 6) % 7 // Montag = 0
+	return k.Tage&(1<<wochentag) != 0
+}
+
+// Fahrplan ist eine Version des Soll-Fahrplans. Die Halte der Fahrten liegen hintereinander:
+// Fahrt f belegt die Positionen Start[f] bis Ende[f]-1.
+type Fahrplan struct {
+	Quelle   string
+	Version  string
+	Zone     *time.Location
+	Halte    []Halt
+	HaltNach map[string]int32
+	Linien   []Linie
+	Fahrten  []Fahrt
+	Kalender []Kalender
+
+	// Start und Ende je Fahrt in HaltIdx, Seq, An, Ab; Fahrten mit gleichem Inhalt teilen ihre Positionen
+	Start   []int32
+	Ende    []int32
+	HaltIdx []int32
+	Seq     []uint32
+	An, Ab  []int32 // Sekunden ab Mittag minus 12 h des Betriebstags
+
+	fahrtNach map[uint64]int32 // cityHash64(trip_id) → Fahrt
+	fahrtHash []uint64         // Fahrt → cityHash64(trip_id)
+
+	mu             sync.Mutex // schützt aktiv und zeitraum, die bei gleichzeitigen Anfragen entstehen
+	aktiv          map[Datum][]int32
+	ende           map[Datum]int32 // späteste Ankunft der an einem Tag aktiven Fahrten
+	ohneSollzeiten int
+	// eigenePositionen: Fahrten, die beim Ersetzen der Sollzeiten eigene Positionen bekamen (geteilter Inhalt,
+	// verschiedener Ersatz)
+	eigenePositionen int
+	hg               *haltGitter // Halte nach Lage, für die Zuordnung fremder Echtzeit
+	hgUmkreis        float64
+	zeitraum         [2]int32 // früheste Abfahrt, späteste Ankunft aller Fahrten (Sekunden ab Basis)
+	zeitGesetzt      bool
+}
+
+// Zeitraum liefert früheste Abfahrt und späteste Ankunft aller Fahrten (Sekunden ab Basis des
+// Betriebstags). Ein Betriebstag kann nur in diesem Bereich Fahrten haben.
+func (p *Fahrplan) Zeitraum() (int32, int32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.zeitGesetzt {
+		von, bis := int32(math.MaxInt32), int32(math.MinInt32)
+		for f := range p.Fahrten {
+			e, l := p.Spanne(int32(f))
+			von, bis = min(von, e), max(bis, l)
+		}
+		p.zeitraum, p.zeitGesetzt = [2]int32{von, bis}, true
+	}
+	return p.zeitraum[0], p.zeitraum[1]
+}
+
+// ZieleErgaenzen setzt bei Fahrten ohne Ziel (DELFI von gtfs.de liefert kein headsign) den Namen des letzten
+// Halts, bei Bahnsteigen den der Station.
+func (p *Fahrplan) ZieleErgaenzen() {
+	for f := range p.Fahrten {
+		if p.Fahrten[f].Ziel != "" {
+			continue
+		}
+		_, e := p.Positionen(int32(f))
+		h := p.HaltIdx[e-1]
+		if s := p.Halte[h].Station; s >= 0 {
+			h = s
+		}
+		p.Fahrten[f].Ziel = p.Halte[h].Name
+	}
+}
+
+// Positionen liefert Anfang und Ende (exklusiv) der Halte einer Fahrt.
+func (p *Fahrplan) Positionen(f int32) (int32, int32) { return p.Start[f], p.Ende[f] }
+
+// FahrtNachHash findet eine Fahrt über cityHash64 ihrer trip_id.
+func (p *Fahrplan) FahrtNachHash(h uint64) (int32, bool) {
+	f, ok := p.fahrtNach[h]
+	return f, ok
+}
+
+// TagesEnde liefert die späteste Ankunft (Sekunden ab Basis) der Fahrten, die am Betriebstag d verkehren; ohne
+// Fahrt an d die späteste Ankunft aller Fahrten. Ein Tag ist vorbei, wenn seine Fahrten es sind: einzelne lange
+// Fahrten an anderen Tagen (Fernbusse bis 68:55 im DELFI-Fahrplan) halten ihn so nicht offen.
+func (p *Fahrplan) TagesEnde(d Datum) int32 {
+	p.mu.Lock()
+	e, ok := p.ende[d]
+	p.mu.Unlock()
+	if ok {
+		return e
+	}
+	aktiv := p.Aktiv(d)
+	if len(aktiv) == 0 {
+		_, e = p.Zeitraum()
+	} else {
+		e = math.MinInt32
+		for _, f := range aktiv {
+			_, l := p.Spanne(f)
+			e = max(e, l)
+		}
+	}
+	p.mu.Lock()
+	if p.ende == nil {
+		p.ende = map[Datum]int32{}
+	}
+	p.ende[d] = e
+	p.mu.Unlock()
+	return e
+}
+
+// Aktiv liefert die Fahrten, die am Betriebstag d verkehren (zwischengespeichert).
+func (p *Fahrplan) Aktiv(d Datum) []int32 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if a, ok := p.aktiv[d]; ok {
+		return a
+	}
+	jeKalender := make([]int8, len(p.Kalender))
+	var a []int32
+	for f := range p.Fahrten {
+		k := p.Fahrten[f].Kalender
+		if k < 0 {
+			continue
+		}
+		if jeKalender[k] == 0 {
+			jeKalender[k] = -1
+			if p.Kalender[k].Aktiv(d) {
+				jeKalender[k] = 1
+			}
+		}
+		if jeKalender[k] == 1 {
+			a = append(a, int32(f))
+		}
+	}
+	if p.aktiv == nil {
+		p.aktiv = map[Datum][]int32{}
+	}
+	p.aktiv[d] = a
+	return a
+}
+
+// Gueltig meldet, ob der Fahrplan den Betriebstag abdeckt.
+func (p *Fahrplan) Gueltig(d Datum) error {
+	var von, bis Datum = 1 << 30, 0
+	for i := range p.Kalender {
+		von, bis = min(von, p.Kalender[i].Von), max(bis, p.Kalender[i].Bis)
+		for _, x := range p.Kalender[i].Plus {
+			von, bis = min(von, x), max(bis, x)
+		}
+	}
+	if d < von || d > bis {
+		return fmt.Errorf("Der Fahrplan %s deckt den %s nicht ab, er gilt vom %s bis %s. Einen Tag in diesem Zeitraum wählen.", p.Version, d, von, bis)
+	}
+	return nil
+}
+
+// Indexe baut die Nachschlagetabellen nach dem Laden.
+func (p *Fahrplan) Indexe(fahrtHashes []uint64) {
+	p.HaltNach = make(map[string]int32, len(p.Halte))
+	for i, h := range p.Halte {
+		p.HaltNach[h.ID] = int32(i)
+	}
+	p.fahrtNach, p.fahrtHash = make(map[uint64]int32, len(fahrtHashes)), fahrtHashes
+	for f, h := range fahrtHashes {
+		p.fahrtNach[h] = int32(f)
+	}
+	p.mu.Lock()
+	p.aktiv, p.ende, p.zeitGesetzt = nil, nil, false
+	p.mu.Unlock()
+}
+
+// Spanne liefert erste Abfahrt und letzte Ankunft (Soll, Sekunden ab Basis) einer Fahrt.
+func (p *Fahrplan) Spanne(f int32) (int32, int32) {
+	a, e := p.Positionen(f)
+	return p.Ab[a], p.An[e-1]
+}
+
+// FuegeFahrt hängt eine Fahrt mit ihren Halten an (Halte nach stop_sequence sortiert).
+func (p *Fahrplan) FuegeFahrt(f Fahrt, halte []int32, seq []uint32, an, ab []int32) {
+	p.FuegeFahrten([]Fahrt{f}, halte, seq, an, ab)
+}
+
+// FuegeFahrten fügt Fahrten mit gleichem Inhalt (Halte, Zeiten) hinzu; sie teilen eine Folge von Positionen.
+func (p *Fahrplan) FuegeFahrten(fs []Fahrt, halte []int32, seq []uint32, an, ab []int32) {
+	a := int32(len(p.HaltIdx))
+	p.HaltIdx = append(p.HaltIdx, halte...)
+	p.Seq = append(p.Seq, seq...)
+	p.An = append(p.An, an...)
+	p.Ab = append(p.Ab, ab...)
+	e := int32(len(p.HaltIdx))
+	for _, f := range fs {
+		p.Fahrten = append(p.Fahrten, f)
+		p.Start = append(p.Start, a)
+		p.Ende = append(p.Ende, e)
+	}
+}
+
+// Straffe kürzt die Listen des Fahrplans auf ihre Länge (beim Anhängen entsteht Reserve).
+func (p *Fahrplan) Straffe() {
+	p.HaltIdx, p.Seq, p.An, p.Ab = slices.Clip(slices.Clone(p.HaltIdx)), slices.Clip(slices.Clone(p.Seq)), slices.Clip(slices.Clone(p.An)), slices.Clip(slices.Clone(p.Ab))
+	p.Start, p.Ende, p.Fahrten = slices.Clone(p.Start), slices.Clone(p.Ende), slices.Clone(p.Fahrten)
+}
+
+func unixZeit(t int64) time.Time { return time.Unix(t, 0) }
+
+// ZugNummer bereinigt die Nummer einer Fahrt (trip_short_name): ohne Leerraum und ohne führende Nullen,
+// „005431“ wird „5431“. Nummern aus Ziffern und Buchstaben bleiben, wie sie sind.
+func ZugNummer(s string) string {
+	s = strings.TrimSpace(s)
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return s
+		}
+	}
+	if t := strings.TrimLeft(s, "0"); t != "" {
+		return t
+	}
+	return s
+}

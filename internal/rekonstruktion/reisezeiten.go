@@ -1,0 +1,415 @@
+package rekonstruktion
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Reisezeiten beantworten „Ich will von A nach B: wann fahre ich am besten los?“. Für jede Abfahrtszeit im
+// Raster (auskunft.reise_zeiten_raster_min) und jeden aufgezeichneten Tag: Plan zur Abfahrtszeit suchen, ihn in
+// Wirklichkeit fahren (Reisender.fahre: entscheidet nach damaligem Wissen, erlebt die Ist-Zeiten) und, wenn er
+// reißt, von dort die nächstbeste Verbindung nach Ist-Zeiten nehmen. Die Verbindungen eines Blocks von
+// Abfahrtszeiten (auskunft.reise_zeiten_block) werden je Wissensstand einmal gebaut und von allen geteilt.
+
+// ReiseFahrt ist eine Abfahrtszeit an einem Tag.
+type ReiseFahrt struct {
+	Tag      string `json:"tag"`
+	ZugAb    string `json:"zug_ab,omitempty"` // erste Abfahrt eines Verkehrsmittels laut Plan (HH:MM)
+	Linie    string `json:"linie,omitempty"`  // erstes Verkehrsmittel laut Plan
+	SollMin  *int   `json:"soll_min"`         // Dauer laut Plan ab der Abfahrtszeit; nil: keine Verbindung im Plan
+	IstMin   *int   `json:"ist_min"`          // Dauer in Wirklichkeit; nil: nicht angekommen
+	Umstiege int    `json:"umstiege"`
+	Gerissen bool   `json:"gerissen"`        // der Plan hielt nicht, es ging mit einer anderen Verbindung weiter
+	Grund    string `json:"grund,omitempty"` // was den Plan reißen ließ
+}
+
+// ReiseAbfahrt ist eine Abfahrtszeit mit ihren Fahrten über die Tage.
+type ReiseAbfahrt struct {
+	Ab      string       `json:"ab"` // HH:MM
+	Fahrten []ReiseFahrt `json:"fahrten"`
+}
+
+// Reisezeiten ist die Antwort für ein Paar aus Start und Ziel.
+type Reisezeiten struct {
+	Von       Ort            `json:"von"`
+	Nach      Ort            `json:"nach"`
+	Tage      []string       `json:"tage"`
+	Tagesart  string         `json:"tagesart"`
+	RasterMin int            `json:"raster_min"`
+	Abfahrten []ReiseAbfahrt `json:"abfahrten"`
+	Fahrplan  string         `json:"fahrplan"`
+	Hinweise  []string       `json:"hinweise"`
+}
+
+// ReiseSchritt ist eine Meldung für die Ladeanzeige: was gerade geschieht und wie weit die Rechnung ist (0 bis 1).
+type ReiseSchritt struct {
+	Text         string   `json:"schritt"`
+	Tag          string   `json:"tag,omitempty"`
+	Anteil       float64  `json:"anteil"`                 // ganze Rechnung
+	TagAnteil    float64  `json:"tag_anteil"`             // dieser Tag
+	Fertig       int      `json:"fertig"`                 // gerechnete Abfahrtszeiten dieses Tages
+	Verbindungen int      `json:"verbindungen,omitempty"` // eben gebaute Verbindungen
+	Tage         []string `json:"tage,omitempty"`         // zu Beginn: alle Tage der Rechnung
+	Abfahrten    int      `json:"abfahrten,omitempty"`    // zu Beginn: Abfahrtszeiten je Tag
+}
+
+// Tagesarten der Auswahl; Feiertage zählen nach ihrem Wochentag.
+var tagesarten = map[string]func(time.Weekday) bool{
+	"alle":    func(time.Weekday) bool { return true },
+	"werktag": func(w time.Weekday) bool { return w >= time.Monday && w <= time.Friday },
+	"samstag": func(w time.Weekday) bool { return w == time.Saturday },
+	"sonntag": func(w time.Weekday) bool { return w == time.Sunday },
+}
+
+// reiseSpeicher hält die Ergebnisse abgeschlossener Tage je Paar und Raster (auskunft.reise_zeiten_speicher).
+type reiseSpeicher struct {
+	mu    sync.Mutex
+	m     map[string][]ReiseFahrt
+	reihe []string
+	sem   chan struct{}
+}
+
+func (s *reiseSpeicher) hole(k string) ([]ReiseFahrt, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, ok := s.m[k]
+	return f, ok
+}
+
+func (s *reiseSpeicher) lege(k string, f []ReiseFahrt, max int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m == nil {
+		s.m = map[string][]ReiseFahrt{}
+	}
+	if _, ok := s.m[k]; !ok {
+		s.reihe = append(s.reihe, k)
+	}
+	s.m[k] = f
+	for len(s.reihe) > max {
+		delete(s.m, s.reihe[0])
+		s.reihe = s.reihe[1:]
+	}
+}
+
+// Reisezeiten rechnet die Abfahrtszeiten von vonStunde bis bisStunde (Ortszeit) über die abgeschlossenen Tage
+// der Tagesart, bis zu auskunft.reise_zeiten_gleichzeitig Tage zugleich. melde erfährt jeden Schritt (für die
+// Ladeanzeige), auch aus mehreren Goroutinen nacheinander; nil, wenn niemand zuhört.
+func (a *Auskunft) Reisezeiten(ctx context.Context, von, nach string, vonStunde, bisStunde int, tagesart string, melde func(ReiseSchritt)) (*Reisezeiten, error) {
+	return a.reisezeiten(ctx, von, nach, vonStunde, bisStunde, tagesart, melde, true)
+}
+
+// reisezeiten rechnet wie Reisezeiten; merken legt die Anfrage für das nächtliche Ergänzen ab (der nächtliche
+// Lauf selbst merkt sich nichts, sonst verfiele eine Strecke nie).
+func (a *Auskunft) reisezeiten(ctx context.Context, von, nach string, vonStunde, bisStunde int, tagesart string, melde func(ReiseSchritt), merken bool) (*Reisezeiten, error) {
+	var meldeMu sync.Mutex
+	anteile := []float64{}
+	gesamt := func() float64 {
+		s := 0.0
+		for _, x := range anteile {
+			s += x
+		}
+		return s / float64(max(1, len(anteile)))
+	}
+	sage := func(tag, text string, i int, s ReiseSchritt) {
+		if melde == nil {
+			return
+		}
+		meldeMu.Lock()
+		defer meldeMu.Unlock()
+		if i >= 0 {
+			anteile[i] = max(anteile[i], s.TagAnteil)
+			s.TagAnteil = anteile[i]
+		}
+		s.Text, s.Tag, s.Anteil = text, tag, gesamt()
+		melde(s)
+	}
+	passt, ok := tagesarten[tagesart]
+	if !ok {
+		return nil, EingabeFehler{fmt.Errorf("Die Tagesart %q gibt es nicht. Eine von alle, werktag, samstag, sonntag wählen.", tagesart)}
+	}
+	if vonStunde < 0 || bisStunde > 24 || vonStunde >= bisStunde {
+		return nil, EingabeFehler{fmt.Errorf("Das Zeitfenster %d bis %d Uhr passt nicht. Zwei Stunden von 0 bis 24 wählen, die erste vor der zweiten.", vonStunde, bisStunde)}
+	}
+	a.mu.RLock()
+	p, n, r := a.p, a.n, a.r
+	a.mu.RUnlock()
+	if p == nil {
+		return nil, ErrNichtBereit
+	}
+	start, err := a.geo.Finde(ctx, von, p, n.SucheHalt)
+	if err != nil {
+		return nil, EingabeFehler{fmt.Errorf("Start: %w", err)}
+	}
+	ziel, err := a.geo.Finde(ctx, nach, p, n.SucheHalt)
+	if err != nil {
+		return nil, EingabeFehler{fmt.Errorf("Ziel: %w", err)}
+	}
+	zugang, abgang := n.Zugang(start.Lat, start.Lon), n.Zugang(ziel.Lat, ziel.Lon)
+	if len(zugang) == 0 || len(abgang) == 0 {
+		ort := start.Name
+		if len(zugang) > 0 {
+			ort = ziel.Name
+		}
+		return nil, EingabeFehler{fmt.Errorf("Im Umkreis von %d m um %q liegt kein Halt. Anderen Ort wählen oder auskunft.zugang_radius erhöhen.", a.e.ZugangRadius, ort)}
+	}
+	direkt := int32(-1)
+	if g, ok := n.Direkt(start.Lat, start.Lon, ziel.Lat, ziel.Lon); ok {
+		direkt = g
+	}
+	if merken {
+		a.zaehleReise(ctx, start, ziel)
+	}
+	sage("", fmt.Sprintf("Start %s mit %d Halten im Umkreis, Ziel %s mit %d", start.Name, len(zugang), ziel.Name, len(abgang)), -1, ReiseSchritt{})
+
+	// abgeschlossene Tage der Aufzeichnung, die der Fahrplan abdeckt, die jüngsten zuerst
+	heute := DatumAus(a.jetzt().In(a.zone))
+	erster := DatumAus(a.aufzeichnungsbeginn(ctx).In(a.zone))
+	var tage []Datum
+	for d := heute - 1; d >= erster && len(tage) < a.e.ReiseZeitenMaxTage; d-- {
+		if passt(d.Zeit().Weekday()) && p.Gueltig(d) == nil {
+			tage = append([]Datum{d}, tage...)
+		}
+	}
+	if len(tage) == 0 {
+		return nil, EingabeFehler{fmt.Errorf("Für die Tagesart %q gibt es noch keinen abgeschlossenen Tag in der Aufzeichnung. Andere Tagesart wählen oder „alle“.", tagesart)}
+	}
+	var minuten []int
+	for m := vonStunde * 60; m < bisStunde*60; m += a.e.ReiseZeitenRasterMin {
+		minuten = append(minuten, m)
+	}
+	namen := make([]string, len(tage))
+	for i, d := range tage {
+		namen[i] = d.String()
+	}
+	sage("", fmt.Sprintf("%d %s mit je %d Abfahrtszeiten von %d bis %d Uhr", len(tage), map[bool]string{true: "Tag", false: "Tage"}[len(tage) == 1], len(minuten), vonStunde, bisStunde), -1, ReiseSchritt{Tage: namen, Abfahrten: len(minuten)})
+	ant := &Reisezeiten{Von: start, Nach: ziel, Tagesart: tagesart, RasterMin: a.e.ReiseZeitenRasterMin, Fahrplan: p.Quelle + " " + p.Version, Hinweise: []string{}}
+	for _, m := range minuten {
+		ant.Abfahrten = append(ant.Abfahrten, ReiseAbfahrt{Ab: fmt.Sprintf("%02d:%02d", m/60, m%60), Fahrten: []ReiseFahrt{}})
+	}
+	a.reise.mu.Lock()
+	if a.reise.sem == nil {
+		a.reise.sem = make(chan struct{}, a.e.ReiseZeitenGleichzeitig)
+	}
+	sem := a.reise.sem
+	a.reise.mu.Unlock()
+	// dauerhafter Speicher: gefragte Strecke merken, schon gerechnete Tage lesen
+	k := Reiseschluessel{Stand: a.e.ReiseZeitenStand, Von: start.Name, Nach: ziel.Name, Raster: a.e.ReiseZeitenRasterMin, VonH: vonStunde, BisH: bisStunde}
+	rs, mitSpeicher := a.q.(Reisespeicher)
+	gespeichert := map[Datum][]ReiseFahrt{}
+	if mitSpeicher {
+		if merken {
+			if err := rs.MerkeReiseanfrage(ctx, Reiseanfrage{Von: von, Nach: nach, Raster: k.Raster, VonH: vonStunde, BisH: bisStunde, Gefragt: a.jetzt()}); err != nil {
+				a.log.Warn("Gefragte Strecke nicht gemerkt; sie wird nachts nicht ergänzt", "fehler", err)
+			}
+		}
+		if g, err := rs.LiesReisezeiten(ctx, k, tage); err != nil {
+			a.log.Warn("Gespeicherte Reisezeiten nicht gelesen; die Tage werden gerechnet", "fehler", err)
+		} else {
+			gespeichert = g
+		}
+	}
+	meldeMu.Lock()
+	anteile = make([]float64, len(tage))
+	meldeMu.Unlock()
+	ergebnis := make([][]ReiseFahrt, len(tage))
+	fehler := make([]error, len(tage))
+	tagCtx, abbruch := context.WithCancel(ctx)
+	defer abbruch()
+	var wg sync.WaitGroup
+	for i, d := range tage {
+		ant.Tage = append(ant.Tage, d.String())
+		schluessel := fmt.Sprintf("%d|%s|%s|%d|%d-%d|%d", k.Stand, k.Von, k.Nach, k.Raster, k.VonH, k.BisH, d)
+		if f, ok := a.reise.hole(schluessel); ok {
+			ergebnis[i] = f
+			sage(d.String(), "aus dem Zwischenspeicher", i, ReiseSchritt{TagAnteil: 1, Fertig: len(minuten)})
+			continue
+		}
+		if f, ok := gespeichert[d]; ok && len(f) == len(minuten) {
+			ergebnis[i] = f
+			a.reise.lege(schluessel, f, a.e.ReiseZeitenSpeicher)
+			sage(d.String(), "aus der Datenbank", i, ReiseSchritt{TagAnteil: 1, Fertig: len(minuten)})
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-tagCtx.Done():
+				fehler[i] = tagCtx.Err()
+				return
+			}
+			defer func() { <-sem }()
+			f, err := a.reisezeitenTag(tagCtx, p, n, r, d, zugang, abgang, direkt, minuten, func(s ReiseSchritt) { sage(d.String(), s.Text, i, s) })
+			if err != nil {
+				fehler[i] = err
+				abbruch()
+				return
+			}
+			a.reise.lege(schluessel, f, a.e.ReiseZeitenSpeicher)
+			if mitSpeicher {
+				if err := rs.SchreibeReisezeiten(context.WithoutCancel(tagCtx), k, d, f); err != nil {
+					a.log.Warn("Reisezeiten eines Tages nicht gespeichert; sie bleiben bis zum Neustart im Arbeitsspeicher", "tag", d.String(), "fehler", err)
+				}
+			}
+			ergebnis[i] = f
+		}()
+	}
+	wg.Wait()
+	for i := range tage {
+		if fehler[i] != nil {
+			if ctx.Err() == nil && errors.Is(fehler[i], context.Canceled) {
+				continue // abgebrochen wegen des Fehlers eines anderen Tages
+			}
+			return nil, fehler[i]
+		}
+	}
+	for _, e := range fehler {
+		if e != nil {
+			return nil, e
+		}
+	}
+	for _, f := range ergebnis {
+		for j := range f {
+			ant.Abfahrten[j].Fahrten = append(ant.Abfahrten[j].Fahrten, f[j])
+		}
+	}
+	if len(tage) < a.e.ReiseZeitenMinTage {
+		ant.Hinweise = append(ant.Hinweise, fmt.Sprintf("Die Aussage beruht auf %d %s. Belastbar wird sie ab etwa %d Tagen derselben Art.", len(tage), map[bool]string{true: "Tag", false: "Tagen"}[len(tage) == 1], a.e.ReiseZeitenMinTage))
+	}
+	return ant, nil
+}
+
+// reisezeitenTag rechnet alle Abfahrtszeiten (Minuten ab Mitternacht) eines Tages.
+// melde erfährt Schritt, Anteil des Tages (0 bis 1), gerechnete Abfahrtszeiten und gebaute Verbindungen.
+func (a *Auskunft) reisezeitenTag(ctx context.Context, p *Fahrplan, n *Netz, r *Router, d Datum, zugang, abgang []Fussweg, direkt int32, minuten []int, meldeTag func(ReiseSchritt)) ([]ReiseFahrt, error) {
+	gerechnet := 0
+	melde := func(text string, anteil float64, verbindungen ...int) {
+		s := ReiseSchritt{Text: text, TagAnteil: anteil, Fertig: gerechnet}
+		if len(verbindungen) > 0 {
+			s.Verbindungen = verbindungen[0]
+		}
+		meldeTag(s)
+	}
+	spanne := int64(a.e.ReiseZeitenSpanne.D().Seconds())
+	basis := d.Basis(p.Zone)
+	letzter := DatumAus(unixZeit(basis + int64(minuten[len(minuten)-1])*60 + spanne).In(a.zone))
+	var tage []Tag
+	const ladeAnteil = 0.15 // Anteil des Ladens der Echtzeit am Tag, für die Ladeanzeige
+	for t := d - 1; t <= letzter; t++ {
+		anteil := ladeAnteil * float64(t-d+1) / float64(letzter-d+2)
+		melde(fmt.Sprintf("Echtzeit vom %s wird bereitgestellt", t), anteil)
+		z, err := a.tag(ctx, p, t)
+		if err != nil {
+			return nil, err
+		}
+		zeilen, _ := z.Umfang()
+		melde(fmt.Sprintf("Echtzeit vom %s: %s Änderungen", t, tausender(zeilen)), anteil)
+		tage = append(tage, Tag{t, z})
+	}
+	anteil := func(k int) float64 { return ladeAnteil + (1-ladeAnteil)*float64(k)/float64(len(minuten)) }
+	startAb := func(t0 int64) []Startpunkt {
+		s := make([]Startpunkt, len(zugang))
+		for i, z := range zugang {
+			s[i] = Startpunkt{Halt: z.Halt, Bereit: t0 + int64(z.Dauer), Gehen: z.Dauer}
+		}
+		return s
+	}
+	ergebnis := make([]ReiseFahrt, len(minuten))
+	block := int64(a.e.ReiseZeitenBlock.D().Seconds())
+	rs := NeuerReisender(r, tage, abgang)
+	for i := 0; i < len(minuten); {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		t0 := basis + int64(minuten[i])*60
+		j := i
+		for j < len(minuten) && basis+int64(minuten[j])*60 < t0+block {
+			j++
+		}
+		tEnde := basis + int64(minuten[j-1])*60
+		s := Suche{Ab: t0, Start: startAb(t0), Ziel: abgang, Direkt: direkt, Bis: Soll, Tage: tage}
+		melde(fmt.Sprintf("Verbindungen laut Plan für %s–%s Uhr werden gebaut", uhrMin(p, t0), uhrMin(p, tEnde)), anteil(i))
+		soll := r.BaueNetzstand(s, tEnde+spanne)
+		melde(fmt.Sprintf("%s Verbindungen laut Plan im Korridor, %d Abfahrtszeiten werden gesucht", tausender(soll.Verbindungen()), j-i), anteil(i), soll.Verbindungen())
+		plaene := make([]Weg, j-i)
+		for k := i; k < j; k++ {
+			t := basis + int64(minuten[k])*60
+			plaene[k-i] = r.SucheIn(soll, Suche{Ab: t, Start: startAb(t), Ziel: abgang, Direkt: direkt, Bis: Soll, Tage: tage})
+		}
+		soll = nil
+		var ist *Netzstand // erst bauen, wenn ein Plan reißt
+		for k := i; k < j; k++ {
+			t := basis + int64(minuten[k])*60
+			plan := plaene[k-i]
+			f := ReiseFahrt{Tag: d.String()}
+			if !plan.Gefunden {
+				ergebnis[k] = f
+				gerechnet++
+				continue
+			}
+			sollMin := int((plan.Ankunft - t) / 60)
+			f.SollMin, f.Umstiege = &sollMin, plan.Umstiege()
+			for _, ab := range plan.Abschnitte {
+				if !ab.Fuss {
+					f.ZugAb, f.Linie = uhrMin(p, ab.Ab), p.Linien[p.Fahrten[ab.Fahrt].Linie].Name
+					break
+				}
+			}
+			var v Verlauf
+			fertig, weiter, jetzt, _ := rs.fahre(&v, plan, t, map[FahrtAmTag]bool{})
+			if fertig {
+				m := int((jetzt - t) / 60)
+				f.IstMin = &m
+			} else {
+				f.Gerissen = true
+				if len(v.Ereignisse) > 0 {
+					f.Grund = v.Ereignisse[len(v.Ereignisse)-1].Text
+				}
+				if ist == nil {
+					melde(fmt.Sprintf("%s: %s Verbindungen nach Ist-Zeiten für %s–%s Uhr werden gebaut", uhrMin(p, t), kuerze(f.Grund), uhrMin(p, t0), uhrMin(p, tEnde)), anteil(k))
+					s.Bis = Ist
+					ist = r.BaueNetzstand(s, tEnde+spanne)
+					melde(fmt.Sprintf("%s Verbindungen nach Ist-Zeiten im Korridor", tausender(ist.Verbindungen())), anteil(k), ist.Verbindungen())
+				}
+				if w := r.SucheIn(ist, Suche{Ab: jetzt, Start: weiter, Ziel: abgang, Direkt: -1, Bis: Ist, Tage: tage}); w.Gefunden {
+					m := int((w.Ankunft - t) / 60)
+					f.IstMin = &m
+				}
+			}
+			ergebnis[k] = f
+			gerechnet++
+		}
+		melde(fmt.Sprintf("Abfahrten %s–%s Uhr gerechnet", uhrMin(p, t0), uhrMin(p, tEnde)), anteil(j))
+		i = j
+	}
+	return ergebnis, nil
+}
+
+// kuerze nimmt den ersten Satz eines Ereignistexts für die Ladeanzeige.
+func kuerze(s string) string {
+	if i := strings.Index(s, ". "); i > 0 {
+		return s[:i+1]
+	}
+	return s
+}
+
+func uhrMin(p *Fahrplan, t int64) string { return unixZeit(t).In(p.Zone).Format("15:04") }
+
+// tausender schreibt eine Zahl mit Punkten: 1234567 → 1.234.567.
+func tausender(n int) string {
+	s := fmt.Sprint(n)
+	var b strings.Builder
+	for i, c := range s {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			b.WriteByte('.')
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
+}

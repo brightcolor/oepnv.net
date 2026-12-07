@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PublicationDelivery xmlns="http://www.netex.org.uk/netex"><dataObjects><SiteFrame><stopPlaces>
+<StopPlace responsibilitySetRef="dbinfrago:65821ac1-d2ce-5456-8167-b4ee3e9dab1e" version="0" id="dhid:de:06633:201485:EdB">
+                            <keyList>
+                                <KeyValue>
+                                    <Key>NORMALIZED_ID_URI</Key>
+                                    <Value>https://id.vdv.de/dhid/de%3A06633%3A201485%3AEdB</Value>
+                                </KeyValue>
+                                <KeyValue>
+                                    <Key>EVA</Key>
+                                    <Value>8000530</Value>
+                                </KeyValue>
+                                <KeyValue>
+                                    <Key>RIL</Key>
+                                    <Value>FAHN</Value>
+                                </KeyValue>
+                            </keyList>
+                            <privateCodes>
+                                <PrivateCode type="https://daten.bahnhof.de/namespace/stada/">102</PrivateCode>
+                            </privateCodes>
+                            <Name lang="de">Altenhasungen<Text lang="de">Altenhasungen</Text>
+                            </Name>
+                            <PrivateCode>102</PrivateCode>
+                            <placeTypes>
+                                <TypeOfPlaceRef ref="epip:monomodal" versionRef="1.0"/>
+                            </placeTypes>
+                            <Url>https://www.bahnhof.de/id/102</Url>
+                            <PostalAddress version="0" id="dbinfrago:2bdad5c0-84e7-5b7f-974a-bdd4daf04a61">
+                                <CountryRef>DE</CountryRef>
+                                <Street lang="de">Hardtstraße</Street>
+                                <Town lang="de">Wolfhagen</Town>
+                                <PostCode>34466</PostCode>
+                            </PostalAddress>
+                            <PublicUse>all</PublicUse>
+                            <Gated>openArea</Gated>
+                            <Lighting>wellLit</Lighting>
+                            <SiteType>transport</SiteType>
+                            <Locale>
+                                <TimeZone>Europe/Berlin</TimeZone>
+                                <DefaultLanguage>de-DE</DefaultLanguage>
+                            </Locale>
+                            <ParentSiteRef ref="dhid:de:06633:201485" versionRef="any"/>
+                            <TransportMode>rail</TransportMode>
+                            <StopPlaceType>railStation</StopPlaceType>
+                            <quays>
+                                <Quay version="0" id="dbinfrago-temporary:63af3314-7813-5d0b-bdcb-d9ee4cd17883">
+                                    <keyList>
+                                        <KeyValue>
+                                            <Key>NORMALIZED_ID_URI</Key>
+                                            <Value>https://daten.bahnhof.de/namespace/dbinfrago-temporary/63af3314-7813-5d0b-bdcb-d9ee4cd17883</Value>
+                                        </KeyValue>
+                                    </keyList>
+                                    <Name lang="de">Bahnsteig 1</Name>
+                                    <PublicUse>all</PublicUse>
+                                    <Gated>openArea</Gated>
+                                    <Lighting>wellLit</Lighting>
+                                    <SiteRef ref="dhid:de:06633:201485:EdB"/>
+                                    <TransportMode>rail</TransportMode>
+                                    <QuayType>railIslandPlatform</QuayType>
+                                </Quay>
+                                <Quay version="0" id="dhid:de:06633:201485::1">
+                                    <keyList>
+                                        <KeyValue>
+                                            <Key>NORMALIZED_ID_URI</Key>
+                                            <Value>https://id.vdv.de/dhid/de%3A06633%3A201485%3A%3A1</Value>
+                                        </KeyValue>
+                                    </keyList>
+                                    <Name lang="de">Gleis 1</Name>
+                                    <Length>105</Length>
+                                    <PlateCode>Gleis 1</PlateCode>
+                                    <QuayType>railPlatform</QuayType>
+                                    <PlatformHeight>38</PlatformHeight>
+                                    <ParentQuayRef ref="dbinfrago-temporary:63af3314-7813-5d0b-bdcb-d9ee4cd17883"/>
+                                </Quay>
+                            </quays>
+                            <pathLinks>
+                                <SitePathLink version="0" id="dbinfrago:25d5e574-58b7-565a-bd26-6949327e6899">
+                                    <keyList>
+                                        <KeyValue>
+                                            <Key>NORMALIZED_ID_URI</Key>
+                                            <Value>https://daten.bahnhof.de/namespace/dbinfrago/25d5e574-58b7-565a-bd26-6949327e6899</Value>
+                                        </KeyValue>
+                                    </keyList>
+                                    <Name lang="de">Gleis 1 ↔ Bahnsteig 1</Name>
+                                    <From>
+                                        <PlaceRef ref="dhid:de:06633:201485::1"/>
+                                    </From>
+                                    <To>
+                                        <PlaceRef ref="dbinfrago-temporary:63af3314-7813-5d0b-bdcb-d9ee4cd17883"/>
+                                    </To>
+                                    <PublicUse>all</PublicUse>
+                                    <AllowedUse>twoWay</AllowedUse>
+                                    <SiteRef ref="dhid:de:06633:201485:EdB"/>
+                                </SitePathLink>
+                            </pathLinks>
+                        </StopPlace>
+</stopPlaces></SiteFrame></dataObjects></PublicationDelivery>

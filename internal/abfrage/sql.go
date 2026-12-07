@@ -1,0 +1,140 @@
+package abfrage
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2"
+
+	"github.com/brightcolor/oepnv.net/internal/einstellungen"
+)
+
+// Filter ist eine Bedingung: Dimension ist (nicht) einer der Werte.
+type Filter struct {
+	Dimension string   `json:"dimension" toml:"dimension"`
+	Operator  string   `json:"operator" toml:"operator"` // ist, ist_nicht
+	Werte     []string `json:"werte" toml:"werte"`
+}
+
+// Frage ist die strukturierte Frage der Seite.
+type Frage struct {
+	Kennzahl    string   `json:"kennzahl" toml:"kennzahl"`
+	ToleranzMin int      `json:"toleranz_min" toml:"toleranz_min"`
+	Dimensionen []string `json:"dimensionen" toml:"dimensionen"`
+	Filter      []Filter `json:"filter" toml:"filter"`
+	Von         string   `json:"von" toml:"von"`
+	Bis         string   `json:"bis" toml:"bis"`
+}
+
+// Fehler ist ein Fehler mit verständlichem Text und einer Art für die Seite.
+type Fehler struct{ Text, Art string }
+
+func (f *Fehler) Error() string { return f.Text }
+
+func eingabe(format string, a ...any) error { return &Fehler{fmt.Sprintf(format, a...), "eingabe"} }
+
+// Gebaut ist das geprüfte SQL einer Frage mit seinen Parametern.
+type Gebaut struct {
+	SQL         string
+	Parameter   []any
+	Kennzahl    *Kennzahl
+	Dimensionen []*Dimension
+	Von, Bis    time.Time
+	ToleranzMin int
+}
+
+// Baue prüft jede Angabe gegen das Verzeichnis und setzt das SQL nur aus Verzeichnisausdrücken zusammen.
+// Werte der Nutzer stehen ausschließlich in Parameter.
+// bedingungen prüft Zeitraum und Filter und liefert die WHERE-Teile mit ihren Parametern.
+func (v *Verzeichnis) bedingungen(f Frage, e einstellungen.Editor, heute time.Time) (wo []string, par []any, von, bis time.Time, err error) {
+	tag := func(t time.Time) time.Time { return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC) }
+	bis, von = tag(heute), tag(heute).AddDate(0, 0, -30)
+	if f.Bis != "" {
+		if bis, err = time.Parse("2006-01-02", f.Bis); err != nil {
+			return nil, nil, von, bis, eingabe("Das Enddatum %q ist ungültig. Form JJJJ-MM-TT verwenden.", f.Bis)
+		}
+	}
+	if f.Von != "" {
+		if von, err = time.Parse("2006-01-02", f.Von); err != nil {
+			return nil, nil, von, bis, eingabe("Das Anfangsdatum %q ist ungültig. Form JJJJ-MM-TT verwenden.", f.Von)
+		}
+	}
+	if bis.Before(von) {
+		return nil, nil, von, bis, eingabe("Das Enddatum liegt vor dem Anfangsdatum. Die beiden Daten tauschen.")
+	}
+	if tage := int(bis.Sub(von).Hours()/24) + 1; tage > e.MaxZeitraumTage {
+		return nil, nil, von, bis, eingabe("Der Zeitraum umfasst %d Tage, erlaubt sind höchstens %d. Zeitraum verkleinern.", tage, e.MaxZeitraumTage)
+	}
+	par = []any{clickhouse.Named("von", von.Format("2006-01-02")), clickhouse.Named("bis", bis.Format("2006-01-02"))}
+	wo = []string{"tag BETWEEN @von AND @bis"}
+	for i, fl := range f.Filter {
+		d, ok := v.Dimension(fl.Dimension)
+		if !ok {
+			return nil, nil, von, bis, eingabe("Die Bedingung nutzt die unbekannte Dimension %q.", fl.Dimension)
+		}
+		op := map[string]string{"ist": "IN", "ist_nicht": "NOT IN"}[fl.Operator]
+		if op == "" {
+			return nil, nil, von, bis, eingabe("Der Operator %q ist unbekannt. „ist“ oder „ist_nicht“ verwenden.", fl.Operator)
+		}
+		if len(fl.Werte) == 0 {
+			continue
+		}
+		name := fmt.Sprintf("f%d", i)
+		wo = append(wo, fmt.Sprintf("toString(%s) %s (@%s)", d.Ausdruck, op, name))
+		par = append(par, clickhouse.Named(name, fl.Werte))
+	}
+	return wo, par, von, bis, nil
+}
+
+// Baue prüft jede Angabe gegen das Verzeichnis und setzt das SQL nur aus Verzeichnisausdrücken zusammen.
+// Werte der Nutzer stehen ausschließlich in Parameter.
+func (v *Verzeichnis) Baue(f Frage, e einstellungen.Editor, heute time.Time) (*Gebaut, error) {
+	k, ok := v.Kennzahl(f.Kennzahl)
+	if !ok {
+		return nil, eingabe("Die Kennzahl %q gibt es nicht. Eine Kennzahl aus der Liste wählen.", f.Kennzahl)
+	}
+	if len(f.Dimensionen) > e.MaxDimensionen {
+		return nil, eingabe("Es lassen sich höchstens %d Dimensionen verbinden (Einstellung editor.max_dimensionen), gewählt waren %d. Eine Dimension entfernen.", e.MaxDimensionen, len(f.Dimensionen))
+	}
+	for i, s := range f.Dimensionen {
+		if slices.Contains(f.Dimensionen[:i], s) {
+			return nil, eingabe("Die Dimension %q steht zweimal in der Frage. Eine davon entfernen.", s)
+		}
+	}
+	g := &Gebaut{Kennzahl: k, ToleranzMin: f.ToleranzMin}
+	if g.ToleranzMin <= 0 {
+		g.ToleranzMin = int(e.ToleranzVorgabe.D().Minutes())
+	}
+	if g.ToleranzMin > 60 {
+		return nil, eingabe("Die Toleranz von %d Minuten ist zu groß. Höchstens 60 Minuten wählen.", g.ToleranzMin)
+	}
+	wo, par, von, bis, err := v.bedingungen(f, e, heute)
+	if err != nil {
+		return nil, err
+	}
+	g.Von, g.Bis = von, bis
+	par = append(par, clickhouse.Named("grenze", e.MaxZeilen))
+	if strings.Contains(k.Ausdruck, "@toleranz") {
+		par = append(par, clickhouse.Named("toleranz", g.ToleranzMin*60))
+	}
+	var spalten, gruppen []string
+	for i, s := range f.Dimensionen {
+		d, ok := v.Dimension(s)
+		if !ok {
+			return nil, eingabe("Die Dimension %q gibt es nicht. Eine Dimension aus der Liste wählen.", s)
+		}
+		g.Dimensionen = append(g.Dimensionen, d)
+		spalten = append(spalten, fmt.Sprintf("toString(%s) AS d%d", d.Ausdruck, i))
+		gruppen = append(gruppen, fmt.Sprintf("d%d", i))
+	}
+	sql := "SELECT " + strings.Join(append(spalten, k.Ausdruck+" AS wert", "count() AS halte", "countIf(echtzeit = 1) AS mit_echtzeit"), ", ") +
+		"\nFROM ankunft\nWHERE " + strings.Join(wo, "\n  AND ")
+	if len(gruppen) > 0 {
+		sql += "\nGROUP BY " + strings.Join(gruppen, ", ") + " WITH TOTALS\nORDER BY " + strings.Join(gruppen, ", ")
+	}
+	sql += "\nLIMIT @grenze"
+	g.SQL, g.Parameter = sql, par
+	return g, nil
+}

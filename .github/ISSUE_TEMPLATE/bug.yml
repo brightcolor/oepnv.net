@@ -1,0 +1,29 @@
+name: Fehler melden
+description: Etwas funktioniert falsch oder die Daten stimmen nicht.
+labels: [bug]
+body:
+  - type: textarea
+    id: was
+    attributes:
+      label: Was ist passiert?
+      description: Beschreibe, was du erwartet hast und was stattdessen geschah.
+    validations:
+      required: true
+  - type: textarea
+    id: schritte
+    attributes:
+      label: So lässt es sich nachstellen
+      description: Schritte, Adresse in der Anwendung, Datum und Uhrzeit, betroffene Linie oder Haltestelle.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version oder Instanz
+      description: Ausgabe von `fahrtenschreiber version` oder die Adresse der Instanz.
+  - type: textarea
+    id: log
+    attributes:
+      label: Log oder Fehlermeldung
+      description: Bitte ohne Zugangsdaten und ohne private Adressen.
+      render: text

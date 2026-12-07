@@ -1,0 +1,784 @@
+# fahrtenschreiber – alle Einstellungen mit Vorgabe und Wirkung.
+# Nicht gesetzte Werte nehmen die Vorgabe. Jede Einstellung lässt sich auch per
+# Umgebungsvariable setzen: FS__ABSCHNITT__SCHLUESSEL, etwa FS__QUELLEN__IRIS__AKTIV=true.
+
+[rohspeicher]
+pfad = "/daten/roh"                         # Wurzel der Segmentdateien <quelle>/<JJJJ>/<JJJJ-MM-TT>.seg
+woerterbuch_pfad = "/daten/woerterbuecher"  # zstd-Wörterbücher: <quelle>.dict ist aktiv, <quelle>-<id>.dict zum Lesen alter Segmente
+vollstand_abstand = "1h"                    # spätestens so oft speichert ein Strom seine Antwort vollständig (1m bis 24h)
+zstd_stufe = 3                              # Kompressionsstufe beim Aufzeichnen (1 bis 22); niedrig hält die CPU frei
+nachverdichten_stufe = 19                   # Stufe für das nächtliche Nachverdichten der Vortage (0 = aus, 1 bis 22)
+nachverdichten_uhrzeit = "02:30"            # Uhrzeit des Nachverdichtens in UTC (HH:MM)
+gleiche_inhalte_einmal = true               # Antwort mit gleichem Inhalt wie die zuletzt gespeicherte nur als „unverändert“ ablegen
+zustand_pfad = "/daten/zustand"             # ETags, Größen und Zeitpunkte je Strom; ein Neustart lädt dadurch nichts doppelt
+zustand_sichern = "5m"                      # so oft wird die Zustandsdatei geschrieben, ganz; ein Absturz verliert höchstens so viel Gedächtnis (5s bis 1h)
+zustand_behalten = "48h"                    # Einträge der Zustandsdatei ohne Abruf in dieser Zeit fallen heraus; IRIS legt je Bahnhof und Stunde einen an (6h bis 87600h)
+# Inhaltsgleiche Ablage von ZIP-Antworten (Quellen mit inhalt_abgleich = true), nachts beim Nachverdichten:
+# jede Datei im ZIP Zeile für Zeile gegen die nächste Fassung, Byte für Byte gleich wiederherstellbar
+inhalt_nach_tagen = 2                       # Segmente ab diesem Alter umwandeln (2 bis 3650; der Folgetag muss vollständig sein)
+inhalt_vollstand_tage = 7                   # jeden n-ten Tag die letzte Fassung je Strom vollständig (1 bis 365; 1 = jeder Tag eigenständig)
+inhalt_fenster_mib = 32                     # zstd-Fenster in MiB (1 bis 512); Lesen braucht je Stufe der Kette bis zu zwei davon
+inhalt_zip_stufe = 1                        # deflate-Stufe des wiederhergestellten ZIP (0 = ungepackt, bis 9)
+inhalt_max_kette = 400                      # Schutz vor beschädigten Verweisen: höchstens so viele Fassungen hintereinander (10 bis 100000)
+inhalt_arbeit_pfad = "/daten/arbeit"        # Zwischendateien beim Umwandeln, auf der Datenplatte (nie /tmp)
+# Antwort-Abgleich großer Echtzeit-Antworten (Quellen mit antwort_abgleich = true), nachts statt des Nachverdichtens:
+# jede Antwort als zstd-Unterschied zur vorigen des Stroms (--patch-from), Byte für Byte gleich wiederherstellbar
+antwort_programm = "/zstd"                  # zstd-Programm zum Packen (im Image statisch gebaut); Lesen braucht es nicht
+antwort_stufe = 12                          # zstd-Stufe des Unterschieds (1 bis 22); DELFI 09.10.2026: −81 %, 0,25 s je Antwort
+antwort_arbeit_pfad = "/arbeit"             # vorige und aktuelle Antwort je Strom als Datei; tmpfs in compose.yml (FS_ANTWORT_ARBEIT)
+antwort_fenster_mib = 1024                  # größtes zstd-Fenster beim Lesen in MiB (16 bis 4096); fasst vorige plus aktuelle Antwort
+
+[abruf]
+zeitlimit = "2m"                            # Höchstdauer eines Abrufs (1s bis 30m)
+max_antwort_groesse = 2147483648            # größte erlaubte Antwort in Byte (1 KiB bis 3 GiB)
+nutzeragent = "fahrtenschreiber/0.1 (+https://github.com/brightcolor/oepnv.net)"
+
+[status]
+adresse = "0.0.0.0:8080"                    # Statusseite, /health, /metrics; im Container 0.0.0.0, nach außen nur über 127.0.0.1 veröffentlichen
+gesund_nach_intervallen = 3                 # /health meldet eine Quelle als gestört, wenn so viele Intervalle ohne Erfolg vergehen (1 bis 100)
+kopf_frist = "10s"                          # Zeit, die ein Aufrufer der Statusseite für die Anfrage-Kopfzeilen hat
+abschaltfrist = "10s"                       # Zeit zum Beenden der Statusseite beim Stopp
+
+[clickhouse]                                # Ziel des Verarbeiters; Passwort aus CLICKHOUSE_PASSWORT
+adresse = "clickhouse:9000"                 # host:port des nativen Protokolls
+datenbank = "fahrtenschreiber"
+benutzer = "fahrtenschreiber"
+zeitlimit = "1m"                            # Höchstdauer je Anfrage (1s bis 30m)
+
+[verarbeiter]                               # liest die Rohdaten laufend und schreibt nach ClickHouse
+buendelgroesse = 100000                     # Zeilen je Schreibvorgang (1.000 bis 10 Mio.)
+buendel_abstand = "10s"                     # spätestens so oft wird geschrieben (1s bis 10m)
+warten = "5s"                               # Pause am Ende der Rohdaten, bevor neu gelesen wird (1s bis 5m)
+zeitzone = "Europe/Berlin"                  # Ortszeit der IRIS-Zeiten
+gross_ab = 104857600                        # ab dieser Größe in Byte verarbeitet nur eine Quelle gleichzeitig (1 MiB bis 3 GiB)
+profil = false                              # true: /debug/pprof/ auf der Statusadresse (Speicher- und CPU-Profile zur Fehlersuche)
+aufwaermen_puffer = 134217728               # nach einem Neustart gemerkte Antworten je Quelle in Byte, darüber sofort einspielen (1 MiB bis 8 GiB)
+adresse = "0.0.0.0:8081"                    # /health und /metrics; im Container 0.0.0.0, nach außen nur 127.0.0.1
+
+[auskunft]                                  # Rekonstruktion von Reisen (Befehle auskunft und reise)
+adresse = "0.0.0.0:8082"                    # Status und API; im Container 0.0.0.0, nach außen nur 127.0.0.1
+oeffentlich_adresse = ""                    # öffentliche Seiten: /karte, /karte/*, /editor (leer: aus); compose setzt 0.0.0.0:8083
+# Content-Security-Policy der öffentlichen Seiten; Grundkarten (karte_stile) und MapLibre (karte_bibliothek) müssen erlaubt sein
+oeffentlich_csp = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self' https:; worker-src 'self' blob:; child-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+# Länder-Sperre der öffentlichen Seiten: Besucher aus diesen Ländern bekommen 403 mit sperr_text. Die Netze eines Landes holt die
+# Auskunft aus öffentlichen Listen (ein Netz je Zeile, ipdeny.com), legt sie in sperr_ordner ab und holt sie alle sperr_auffrischen neu.
+# Misslingt ein Abruf, gilt die bisherige Liste weiter. Zähler: fahrtenschreiber_sperre_abgewiesen_total{land} unter /metrics.
+sperr_laender = []                          # Ländercodes mit zwei Kleinbuchstaben, etwa ["cn"]; leer: keine Sperre
+sperr_quelle_v4 = "https://www.ipdeny.com/ipblocks/data/aggregated/{land}-aggregated.zone"  # {land}: der Code
+sperr_quelle_v6 = "https://www.ipdeny.com/ipv6/ipaddresses/blocks/{land}.zone"
+sperr_auffrischen = "24h"                   # so alt darf eine Liste werden (1h bis 720h)
+sperr_wiederholen = "15m"                   # Wartezeit nach einem misslungenen Abruf (1m bis 24h)
+sperr_zeitlimit = "30s"                     # Zeitlimit eines Abrufs (1s bis 5m)
+sperr_max_mb = 8                            # größte erlaubte Liste in MB (1 bis 256)
+sperr_ordner = ""                           # Zwischenspeicher, damit die Sperre nach einem Neustart sofort gilt; leer: nur Arbeitsspeicher
+sperr_ausnahmen = []                        # Netze und Adressen, die nie gesperrt werden, etwa ["203.0.113.7", "2001:db8::/32"]
+sperr_ip_kopf = "X-Real-Ip"                 # Kopfzeile mit der Adresse des Besuchers (setzt der Proxy); leer: Adresse der Verbindung
+sperr_text = "Von Ihrem Standort aus ({land}) ist dieser Dienst gesperrt. Wenn Sie sich in einem anderen Land befinden, prüfen Sie VPN oder Proxy und laden die Seite danach neu. / This service is blocked from your location ({land}). If you are in another country, check your VPN or proxy and reload the page."
+iris_gattungen = ["ICE", "IC", "EC", "ECE", "ICD", "RJ", "RJX", "NJ", "EN", "FLX", "TGV", "EST", "THA", "IR", "WB"] # IRIS-Gattung vor Liniennamen aus Ziffern (DB Fernverkehr „62“ → „ICE 62“); leer: aus
+iris_gattungen_tage = 7                     # IRIS-Fahrpläne so vieler Tage lesen (1 bis 60)
+fahrplan_quelle = "delfi_original_gtfs" # Quelle mit format = "gtfs" für das Soll
+sollzeiten_mindesthalte = 3                 # Fahrten mit so vielen Halten und überall derselben Soll-Zeit: ohne Sollzeiten, nicht in Pünktlichkeit, Karte, Reisen (0: aus)
+sollzeiten_ersatz = ["vbn_gtfs", "nahsh_gtfs"] # GTFS-Quellen, aus denen die Zeiten solcher Fahrten übernommen werden (gleiche Linie, Startzeit, erster Halt)
+sollzeiten_toleranz = "1m"                  # Startzeit der Ersatzfahrt darf so weit abweichen (0 bis 1h)
+sollzeiten_anteil = 80                      # Prozent der Halte, die in der Ersatzfahrt gefunden werden müssen; Lücken werden aufgefüllt (1 bis 100)
+# Echtzeitquellen (format = "gtfs-rt") in Rangfolge: je Fahrt gilt die erste Quelle mit Daten, ohne Mischen.
+echtzeit_vorrang = ["delfi_original_rt", "vbb_rt", "vbn_rt", "gtfsde_rt", "iris"]
+iris_echtzeit = "iris"                      # Quelle in echtzeit_vorrang, die als IRIS gilt: Ist-Zeiten der DB über Zugnummer und Soll-Minute für Fahrten ohne GTFS-RT; leer: aus
+iris_echtzeit_kategorien = ["ICE", "IC", "EC", "ECE", "ICD", "RJ", "RJX", "NJ", "EN", "FLX", "TGV", "EST", "THA", "IR", "WB"] # IRIS-Gattungen, deren Ist-Zeiten zählen
+iris_echtzeit_klassen = ["zug"]             # Verkehrsklassen der Fahrten, die Ist-Zeiten aus IRIS bekommen können
+# Zuordnung fremder Echtzeit zum Fahrplan der Auskunft: "Echtzeitquelle|Halte-Quelle|Fahrt-Quelle|Strom".
+# Ist die Fahrt-Quelle der Fahrplan der Auskunft, passt die Echtzeit direkt über die Trip-ID. Sonst werden
+# Halte über gleiche ID oder Name und Umkreis, Fahrten über Soll-Zeiten (aus der Fahrt-Quelle) oder
+# Prognosen gesucht. Strom: Teil der Abruf-Adresse, falls die Fahrt-Quelle mehrere Fahrpläne enthält.
+# Eine Echtzeitquelle ohne Eintrag passt direkt.
+echtzeit_zuordnung = ["delfi_original_rt|delfi_original_gtfs|delfi_original_gtfs|", "gtfsde_rt|delfi_gtfs|delfi_gtfs|", "vbb_rt|delfi_original_gtfs|regional_gtfs|vbb.de", "vbn_rt|vbn_gtfs|vbn_gtfs|"]
+zuordnung_umkreis = 300                     # Meter zwischen fremdem Halt und Halt im Fahrplan bei ähnlichem Namen (10 bis 5000)
+zuordnung_umkreis_ohne_namen = 60           # Meter ohne Namensähnlichkeit (0 bis zuordnung_umkreis)
+zuordnung_namensanteil = 50                 # Prozent der Wörter (ab 3 Zeichen) des kürzeren Namens, die im anderen vorkommen (1 bis 100)
+zuordnung_toleranz = "90s"                  # Abweichung der Soll-Zeiten (0 bis 1h)
+zuordnung_frueh = "10m"                     # Prognose ohne Soll: so weit vor dem Soll zulässig (0 bis 6h)
+zuordnung_spaet = "3h"                      # Prognose ohne Soll: so weit nach dem Soll zulässig (1m bis 24h)
+zuordnung_drift = "20m"                     # Prognose ohne Soll: Änderung der Verspätung zwischen geprüften Halten (0 bis 6h)
+zuordnung_abstand = "5m"                    # Gleichstand: kleinste Abweichung gewinnt bei so viel Vorsprung, sonst mehrdeutig (0 bis 6h)
+zuordnung_pruefhalte = 5                    # geprüfte Halte je fremder Fahrt (1 bis 100)
+zuordnung_mindesthalte = 2                  # davon müssen so viele passen (1 bis zuordnung_pruefhalte)
+zuordnung_stapel = 5000                     # Halte oder Fahrten je Abfrage beim Nachladen fremder Fahrpläne (10 bis 20000)
+speicher_zurueckgeben = true                # nach dem Laden von Fahrplan oder Tag freien Speicher gleich dem System zurückgeben
+zuordnung_kerne = 4 # Kerne für die Zuordnung fremder Echtzeit (1 bis 64; passend zu FS_AUSKUNFT_CPUS)
+zuordnung_fassung = "0h"                    # Fahrplanfassung fremder Quellen: die neueste, die so lange nach Beginn des Betriebstags vorlag (0 bis 48h)
+zuordnung_max_offen = 2000000              # wartende Zeilen nicht zugeordneter Fahrten je Quelle und Tag
+zeitzone = "Europe/Berlin"                  # Ortszeit des Fahrplans
+tage_im_speicher = 7                        # Betriebstage mit Echtzeit im Speicher (1 bis 31)
+echtzeit_abruf_raster = "3s"                # Abrufzeit der Echtzeit im Speicher auf diese Schritte gerundet, 8 statt 12 Byte je Angabe (3s bis 10s)
+echtzeit_max_aenderungen = 100000000        # Änderungen aller Tage zusammen (rund 16 Byte je Änderung); ältere Tage weichen
+tag_laden_zeitlimit = "5m"                  # Laden der Echtzeit eines Tages bricht danach ab (10s bis 2h); bricht der Browser früher ab, lädt der Tag trotzdem fertig
+nachladen = "1m"                            # neue Echtzeit und neue Fahrplanversion prüfen (10s bis 24h)
+suchfenster = "2h"                          # erstes Suchfenster, wird bei Bedarf verdoppelt (30m bis 48h)
+max_reisedauer = "24h"                      # längste betrachtete Reise (Suchfenster bis 72h)
+verspaetung_puffer = "3h"                   # Fahrten so weit vor oder nach dem Fenster (Soll) gelten noch als möglich (0 bis 24h)
+umstieg_halt = "2m"                         # Mindestumstieg am selben Halt
+umstieg_station = "5m"                      # Mindestumstieg zwischen Halten derselben Station
+fussweg_radius = 400                        # Meter für Fußwege zwischen Halten (0 bis 5000)
+umwegfaktor = 130                           # Prozent auf die Luftlinie (100 bis 400)
+gehgeschwindigkeit = 75                     # Meter je Minute (20 bis 300)
+reise_zeiten_raster_min = 15                # „Wann fahre ich am besten los?“: Abstand der Abfahrtszeiten in Minuten (1 bis 240)
+reise_zeiten_von_stunde = 5                 # Vorgabe des Zeitfensters: erste Abfahrt ab dieser Stunde (0 bis 23) …
+reise_zeiten_bis_stunde = 22                # … letzte vor dieser Stunde (bis 24)
+reise_zeiten_spanne = "12h"                 # so lange nach der letzten Abfahrt eines Blocks reichen die Verbindungen (1h bis 72h)
+reise_zeiten_block = "3h"                   # Abfahrtszeiten in diesem Abstand teilen sich die gebauten Verbindungen (größer: schneller, mehr Speicher)
+reise_zeiten_max_tage = 28                  # höchstens so viele abgeschlossene Tage, die jüngsten
+reise_zeiten_min_tage = 10                  # unter so vielen Tagen weist die Antwort auf die schmale Grundlage hin
+reise_zeiten_gleichzeitig = 2               # so viele Tage rechnen gleichzeitig, über alle Anfragen (1 bis 64)
+reise_zeiten_speicher = 2000                # so viele Ergebnisse (Paar × Tag) hält der Zwischenspeicher
+reise_zeiten_auftraege = 6                  # so viele verschiedene Rechnungen höchstens zugleich; gleiche Anfragen teilen sich eine (1 bis 1000)
+reise_zeiten_frist = "30m"                  # eine Rechnung endet spätestens danach, auch ohne Verbindung zur Seite (1m bis 24h)
+reise_zeiten_nachlauf = "15m"               # so lange bleibt eine fertige Rechnung abrufbar, etwa nach einem Verbindungsabbruch (0 bis 24h)
+reise_zeiten_abschnitt = "2s"               # eine Antwort mit Fortschritt dauert höchstens so lange, dann fragt die Seite weiter (100ms bis 10m)
+reise_zeiten_stand = 2                      # Stand der Rechenweise; erhöhen, wenn sich Suche oder Reisender ändern (ältere Ergebnisse gelten dann nicht mehr)
+reise_zeiten_aufbewahrung = "2160h"         # gespeicherte Reisezeiten und gefragte Strecken bleiben so lange (90 Tage; 24h bis 87840h)
+reise_zeiten_nacht_stunde = 5               # zu dieser Stunde (Ortszeit) ergänzt die Auskunft gefragte Strecken und räumt ab (-1 bis 23, -1 aus)
+prognose_stufen_min = [30, 15, 5]           # Güte der Prognosen: so viele Minuten vor der tatsächlichen Ankunft wird die Vorhersage geprüft (1 bis 600)
+prognose_stichprobe = 20000                 # so viele Fahrten mit Echtzeit je Tag, gleichmäßig verteilt (100 bis 10000000)
+prognose_min_halte = 200                    # eine Quelle oder Verkehrsklasse braucht so viele Halte für die Liste
+anschluss_umstieg = "4m"                    # Anschlusssicherheit: so viel Zeit braucht ein Umstieg, geplant und tatsächlich (0 bis 1h)
+anschluss_fenster = "30m"                   # höchstens so viel geplante Umstiegszeit gilt als Anschluss
+anschluss_verkehr = ["zug", "sbahn"]        # Verkehrsklassen, die zählen (zug, sbahn, stadtbahn, bus, faehre, sonst)
+anschluss_mindestzahl = 3                   # ein Linienpaar braucht so viele Umstiege für die Liste der unsichersten
+anschluss_paare = 10                        # so viele Linienpaare je Liste (1 bis 500)
+anschluss_max_tage = 7                      # höchstens so viele Tage, die jüngsten des Zeitraums (1 bis 31)
+tafel_zeilen = 20                           # Bahntafel: so viele Züge je Seite (1 bis 500)
+tafel_rueckschau = "90m"                    # Züge mit Soll so lange vor dem Zeitpunkt kommen in Frage, verspätete stehen noch auf der Tafel (0 bis 24h)
+tafel_fenster = "4h"                        # so weit nach dem Zeitpunkt sucht die Tafel (10m bis 48h)
+tafel_nachlauf = "2m"                       # ein Zug verschwindet so lange nach seiner Ist-Zeit (0 bis 6h)
+tafel_ueber = 3                             # so viele nächste bzw. vorige Halte nennt eine Zeile (0 bis 20)
+korridor_faktor = 1.6                       # Suche nur über Fahrten mit einem Halt im Korridor: Weg Start→Halt→Ziel höchstens Faktor × Luftlinie plus Rand (1 bis 10, 0 schaltet ab)
+korridor_rand_m = 40000                     # Rand des Korridors in Metern, trägt kurze Reisen und Umwege am Anfang und Ende (0 bis 2000000)
+zugang_radius = 1000                        # Meter um Start und Ziel (50 bis 20000)
+zugang_max = 12                             # höchstens so viele Halte um Start und Ziel
+max_neuplanungen = 10                       # Neuplanungen des realistischen Reisenden (0 bis 100)
+photon_url = "https://photon.komoot.io/api" # Geokodierung von Adressen
+stoerungs_woerter = ["sperrung", "ausfall", "fällt", "verspätung", "bauarbeiten", "ersatzverkehr", "störung", "umleitung", "einschränkung", "streik", "unwetter", "polizei", "notarzt"] # Titel mit diesen Wörtern gelten als Störung, sonst als Hinweis
+photon_parameter = "lang=de&limit=1&bbox=5.5,47.0,15.5,55.2" # Sprache, ein Treffer, Suchbereich Deutschland
+geo_zeitlimit = "10s"
+karte_abspielen_schritt = "15m"             # Karte: Abspielen rückt je Takt so weit vor (1m bis 6h); hält bei der aktuellen Zeit an
+karte_abspielen_takt = "2.5s"               # Karte: Abstand zweier Schritte beim Abspielen (500ms bis 1m)
+karte_fenster = "30m" # Karte: Zeitfenster um den gewählten Zeitpunkt (1m bis 6h)
+karte_max_objekte = 30000                   # Karte: höchstens so viele Bahnhöfe und Abschnitte je Antwort
+karte_zwischenspeicher = 32                 # berechnete Kartenlagen im Speicher (1 bis 1000)
+karte_rechenkerne = 4                       # Kerne für eine Kartenlage (1 bis 64; compose begrenzt mit FS_AUSKUNFT_CPUS)
+karte_rand_prozent = 50                     # mitgeladener Rand je Seite in Prozent des Ausschnitts (0 bis 300)
+karte_cache_frisch = "30s"                  # Browser-Zwischenspeicher für Lagen jünger als verspaetung_puffer (0 bis 1h)
+karte_cache_alt = "10m"                     # … für ältere Lagen (0 bis 24h)
+startseite_takt = "1m"                      # Zahlen der Startseite höchstens so oft neu berechnen (10s bis 24h)
+live_takt = "2s"                            # Livezahlen der Sicht „Zahlen“ höchstens so oft messen (1s bis 1m)
+live_fenster = "3m"                         # die Rate je Sekunde gilt für die Messungen dieses Zeitraums; die Quellen liefern in Paketen (5s bis 10m, mindestens live_takt)
+startseite_tage = 7                         # Betriebstage auf der Startseite (1 bis 90)
+startseite_toleranz = "5m"                  # pünktlich bis zu dieser Verspätung (0 bis 1h)
+vorladen = true                             # Echtzeit des laufenden Tags beim Start laden
+vorladen_tage = 7                           # danach so viele jüngste abgeschlossene Tage, solange Platz im Speicher ist (Reise, Bahntafel; 0 bis 366, 0: keine)
+tag_dateien = ""                            # Verzeichnis für die Echtzeit abgeschlossener Tage (je Tag eine Datei, rund 100 MB ungepackt); nach einem Neustart
+                                            # liest die Auskunft die Tage von dort statt aus ClickHouse. Leer: aus. compose.yml setzt "/tage"
+tag_dateien_tage = 35                       # Dateien von Tagen, die so viele Tage zurückliegen, werden gelöscht (1 bis 3650)
+tag_dateien_stand = 3                       # Stand des Inhalts; erhöhen, wenn sich das Laden der Echtzeit ändert: ältere Dateien gelten dann nicht mehr (1 bis 1000000)
+tag_dateien_kompression = "standard"        # zstd-Stufe der Dateien: aus, schnell, standard, besser
+tag_dateien_max_abweichend = 1000           # so viele Fahrten mit geänderten Sollzeiten verliert ein Tag aus der Datei höchstens ihre Echtzeit;
+                                            # darüber kommt er aus ClickHouse (0 bis 10000000)
+# Gattungen für die Pünktlichkeit auf der Startseite und die Editor-Dimensionen „Gattung“ und
+# „Fern- oder Nahverkehr“: "Gattung|Bereich|Verkehrsarten|Muster". Verkehrsarten sind GTFS-route_types
+# (Zahlen oder Bereiche wie 100-117), das Muster ein regulärer Ausdruck auf den Liniennamen; beides
+# darf leer sein. Die erste passende Regel gilt, sonst „ohne Zuordnung“. Höchstens 200 Einträge.
+# gattungen = ["ICE|Fernverkehr|2,100-117|^ICE( |[0-9]|$)", "RE|Nahverkehr|2,100-117|^(RE|IRE)( |[0-9]|$)", "Bus|Nahverkehr|3,700-716|"]
+# Grundkarten zur Auswahl in der Karte, "Name|Stil-URL"; die erste ist die Vorgabe.
+# OpenFreeMap (OpenStreetMap) zeigt die ganze Welt, basemap.de (BKG) nur Deutschland.
+karte_stile = [
+  "OpenFreeMap hell|https://tiles.openfreemap.org/styles/positron",
+  "OpenFreeMap farbig|https://tiles.openfreemap.org/styles/liberty",
+  "OpenFreeMap dunkel|https://tiles.openfreemap.org/styles/dark",
+  "basemap.de grau (nur Deutschland)|https://sgx.geodatenzentrum.de/gdz_basemapde_vektor/styles/bm_web_gry.json",
+  "basemap.de farbig (nur Deutschland)|https://sgx.geodatenzentrum.de/gdz_basemapde_vektor/styles/bm_web_col.json",
+]
+karte_sprache = "de"                         # Ortsnamen auf OpenStreetMap-Grundkarten in dieser Sprache, leer: Landessprache
+karte_ortsnamen = ["place", "Name_Punkt"]   # Quell-Ebenen der Grundkarten mit Ortsnamen (OpenMapTiles, basemap.de): liegen über den Daten, kräftiger gesetzt
+karte_stil_dunkel = "OpenFreeMap dunkel"     # Grundkarte im Dunkelmodus (Name aus karte_stile, leer: wie hell)
+karte_bibliothek = "https://cdnjs.cloudflare.com/ajax/libs/maplibre-gl/4.7.1/maplibre-gl" # MapLibre GL, ohne .js/.css
+karte_strecke_klassen = ["zug", "sbahn"]   # Abschnitte dieser Verkehrsklassen folgen den Bahnhöfen auf dem Weg; leer: gerade Linien
+karte_strecke_ab = 10000                    # Meter: kürzere Abschnitte bleiben gerade (100 bis 1000000)
+karte_strecke_umweg = 130                   # Weg über Bahnhöfe höchstens so viel Prozent der Luftlinie (100 bis 300)
+karte_strecken_bis_zoom = 7                 # bis zu dieser Zoomstufe zeigt „automatisch“ Strecken, darüber einzelne Verbindungen
+karte_strecken_datei = "/gleise/strecken.json.gz" # Streckendatei des Dienstes gleise (OSM, ODbL); leer: Abschnitte folgen den Bahnhöfen
+karte_strassen_datei = "/gleise/strassen/strassen.json.gz" # Streckendatei des Dienstes strassen (Busse auf Straßen, OSM, ODbL); leer: ohne
+karte_gleise_ab_zoom = [12, 9]              # Stufe 10 m ab Zoom 12, 100 m ab Zoom 9, darunter 500 m (absteigend)
+linien_ohne_gleis = true                    # Linien aus linien_ohne_gleis der Streckendatei mit neuem Typ führen (etwa Busse, die DELFI als Straßenbahn führt)
+karte_gleise_pruefen = "1m" # so oft prüfen, ob die Streckendatei neu ist (1s bis 24h)
+karte_halt_max_fahrten = 300 # höchstens so viele Fahrten in der Liste eines Bahnhofs (10 bis 10000)
+karte_bahn_bis_zoom = 8 # bis zu dieser Zoomstufe nur Züge, darüber alle gewählten Verkehrsmittel
+karte_lade_leiste_ab = "200ms"              # Ladeleiste oben erst nach dieser Wartezeit (0 bis 10s)
+karte_lade_hinweis_ab = "3s"                # danach Hinweis über der Karte, was gerade lädt (0 bis 5m)
+nina_url = "https://warnung.bund.de/api31"  # Warn-App NINA (bund.dev), Ebene Warnungen
+nina_quellen = ["mowas", "dwd", "lhp", "police"] # Bevölkerungsschutz, Wetter, Hochwasser, Polizei
+nina_abstand = "5m"                         # Warnungen höchstens so oft neu holen
+nina_max = 300                              # höchstens so viele Warnflächen
+baustellen_dienste = ["roadworks", "closure", "warning"] # Autobahn-API (bund.dev), aus der Aufzeichnung
+baustellen_linien_ab_zoom = 9               # ab dieser Zoomstufe Baustellen als Linie (0 bis 22), darunter nur Punkte
+
+[statistik]                                 # Nutzung der öffentlichen Seiten zählen (Besucher, Suchen, Verbindungen) und in „Zahlen“ zeigen
+# Gezählt wird ohne Cookies und ohne gespeicherte Adressen: ein Besucher ist ein Kurzzeichen aus Adresse und Browserkennung,
+# gemischt mit einem Zufallswert, der nur im Arbeitsspeicher steht und mit dem Tag wechselt. In die Datenbank gehen nur Summen.
+aktiv = true                                # false: nichts zählen, die Auswertung bleibt leer
+takt = "1m"                                 # so oft schreibt der Zähler seine Summen in die Datenbank (5s bis 1h)
+ip_kopf = "X-Real-Ip"                       # Kopfzeile, in der der Proxy die Adresse des Besuchers setzt; leer: Adresse der Verbindung
+bots = '(?i)bot|crawl|spider|slurp|curl/|wget|python|go-http|okhttp|java/|libwww|facebookexternalhit|whatsapp|telegram|discord|slack|preview|monitor|uptime|headless|lighthouse|semrush|ahrefs|mj12|bytespider'  # Roboter und Link-Vorschauen zählen nicht als Besucher
+mobil = '(?i)mobi|android|iphone|ipad'      # Browserkennungen von Mobilgeräten
+dnt = true                                  # Besucher mit „Do Not Track“ oder Global Privacy Control nicht zählen
+ereignisse = ["sicht", "suche", "modus", "teilen", "drei", "auswahl", "langsam"]  # Arten, die die Seite melden darf
+schluessel_max = 80                         # Zeichen je gezähltem Namen (8 bis 500)
+je_minute = 60                              # Meldungen je Besucher und Minute (1 bis 10000)
+schluessel_je_tag = 5000                    # verschiedene Namen je Art und Tag; weitere zählen als „andere“ (10 bis 1000000)
+aufbewahrung_tage = 400                     # so lange bleiben die Summen in der Datenbank (1 bis 3650)
+tage = 30                                   # Zeitraum der Auswertung in „Zahlen“ (1 bis aufbewahrung_tage)
+top = 10                                    # Zeilen je Rangliste (1 bis 100)
+min_besucher = 3                            # ein Name erscheint erst, wenn so viele verschiedene Besucher ihn nutzten (1 bis 1000)
+dauer_stufen = [1, 5, 20]                   # Antwortzeiten in Sekunden: Grenzen der Klassen bis 1 s, 1 bis 5 s, 5 bis 20 s, darüber (1 bis 8 Werte)
+ohne_dauer = ["/", "GET /gestalt/", "GET /vorschau.png", "GET /teilen/", "GET /robots.txt", "GET /sitemap.xml", "GET /karte/strecken-odbl.json.gz", "GET /reise/zeiten", "POST /statistik/ereignis", "GET /{$}"]  # Anfragen ohne Antwortzeit (Anfang des Musters; „/“ sind unbekannte Adressen)
+verteilungen = ["stunde", "wochentag", "sprache", "antwort"]  # Arten, die „Zahlen“ vollständig zeigt statt als Rangliste
+
+[gleise]                                    # Dienst gleise: Strecken der Karte auf den Gleisen von OpenStreetMap (ODbL)
+aktiv = true
+schluessel = "railway"                      # OSM-Merkmal der Wege, deren Werte arten nennt
+# Auszüge von Geofabrik (täglich neu): Deutschland und Nachbarländer für Züge ins Ausland, zusammen rund 19 GB
+osm_urls = [
+  "https://download.geofabrik.de/europe/germany-latest.osm.pbf",
+  "https://download.geofabrik.de/europe/austria-latest.osm.pbf",
+  "https://download.geofabrik.de/europe/switzerland-latest.osm.pbf",
+  "https://download.geofabrik.de/europe/czech-republic-latest.osm.pbf",
+  "https://download.geofabrik.de/europe/poland-latest.osm.pbf",
+  "https://download.geofabrik.de/europe/netherlands-latest.osm.pbf",
+  "https://download.geofabrik.de/europe/belgium-latest.osm.pbf",
+  "https://download.geofabrik.de/europe/luxembourg-latest.osm.pbf",
+  "https://download.geofabrik.de/europe/denmark-latest.osm.pbf",
+  "https://download.geofabrik.de/europe/france-latest.osm.pbf",
+  "https://download.geofabrik.de/europe/italy-latest.osm.pbf",
+]
+pfad = "/daten/gleise"                      # Verzeichnis für Auszug und Streckendatei (die Auskunft liest es als /gleise)
+netz_datei = "gleisnetz.gob.zst"            # gespeichertes Gleisnetz; ein neuer Fahrplan braucht dann keine Auszüge
+auszuege_behalten = false                   # OSM-Auszüge nach dem Lesen behalten (rund 19 GB); sonst gelöscht und bei Bedarf neu geladen
+datei = "strecken.json.gz" # Streckendatei; abgeleitete Datenbank nach ODbL, öffentlich unter /karte/strecken-odbl.json.gz
+osm_alter = "168h"                          # Auszug höchstens so alt, sonst neu laden (1h bis 2160h)
+takt = "6h"                                 # so oft prüfen, ob Fahrplan oder Auszug neu sind (1m bis 168h)
+zeitlimit = "2h"                            # Zeitgrenze für das Laden des Auszugs (1m bis 24h)
+arten = ["rail", "light_rail", "subway", "tram", "narrow_gauge", "funicular"] # Werte von railway, die als Gleis zählen
+ohne_service = ["yard", "siding", "spur"]   # Abstell- und Anschlussgleise zählen nicht
+klassen = ["zug", "sbahn", "stadtbahn"]     # Verkehrsklassen, deren Abschnitte auf Gleise gelegt werden
+fang = 250                                  # Meter um den Bahnsteig, in denen ein Gleis in Frage kommt (10 bis 2000)
+kandidaten = 6                              # so viele nächste Gleise je Bahnsteig (1 bis 50)
+umweg = 150                                 # Weg auf dem Gleis höchstens so viel Prozent der Luftlinie (100 bis 400)
+fang_gewicht = 2                            # Abstand Bahnsteig–Gleis zählt so viel mal wie Weg auf dem Gleis (0 bis 100)
+toleranzen = [10, 100, 500]                 # Meter je Stufe der Vereinfachung, fein zuerst (aufsteigend)
+kerne = 2                                   # Kerne zum Lesen und Legen (1 bis 64)
+bericht = "ohne_strecke.csv"                # CSV der Abschnitte ohne Strecke im Verzeichnis (nur auf dem Server; leer: keiner)
+pruefe_typen = [0, 900, 901, 902, 903, 904, 905, 906] # route_type, deren Linien auf Gleisen fahren müssen (Straßenbahn); leer: keine Prüfung
+pruefe_arten = ["tram", "light_rail", "subway", "rail", "narrow_gauge", "funicular"] # Gleise, die für die Prüfung zählen
+pruefe_abstand = 300                        # Meter: Halt gilt als am Gleis (10 bis 5000)
+pruefe_anteil = 50                          # Prozent der Halte, die am Gleis liegen müssen (1 bis 100)
+typ_je_art = ["funicular|7"]                # liegen genug Halte an dieser Gleisart, bekommt die Linie diesen Typ (7 = Standseilbahn)
+ersatz_typ = 3 # route_type für Linien, die die Prüfung nicht bestehen (3 = Bus)
+bericht_suche = 2000 # Meter: so weit sucht der Bericht das nächste Gleis (0 bis 100000)
+
+
+[strassen]                                  # Dienst strassen (gleise -netz strassen): Busse auf dem Straßennetz von OpenStreetMap (ODbL), wo der Fahrplan keinen genauen Verlauf hat
+aktiv = true
+schluessel = "highway"                      # OSM-Merkmal der Wege
+osm_urls = ["https://download.geofabrik.de/europe/germany-latest.osm.pbf"] # nur Deutschland, rund 4 GB
+pfad = "/daten/gleise/strassen"             # Verzeichnis für Auszug, Netz und Streckendatei (die Auskunft liest es als /gleise/strassen)
+netz_datei = "strassennetz.gob.zst"
+auszuege_behalten = false
+datei = "strassen.json.gz"
+osm_alter = "672h"                          # Auszug höchstens so alt, sonst neu laden (1h bis 2160h)
+takt = "6h"
+zeitlimit = "2h"
+arten = ["motorway", "motorway_link", "trunk", "trunk_link", "primary", "primary_link", "secondary", "secondary_link", "tertiary", "tertiary_link", "unclassified", "residential", "living_street", "service", "road", "busway", "bus_guideway"]
+ohne_service = ["parking_aisle", "driveway", "drive-through", "emergency_access"]
+klassen = ["bus"]
+fang = 60                                   # Meter um die Haltestelle, in denen eine Straße in Frage kommt (10 bis 2000)
+kandidaten = 4
+umweg = 300                                 # Weg auf der Straße höchstens so viel Prozent der Luftlinie (100 bis 400)
+fang_gewicht = 2
+toleranzen = [5, 30]
+kerne = 4
+bericht = "ohne_strecke.csv"
+[editor]                                    # Abfrage-Editor (Teilprojekt 3) und Faktentabelle ankunft
+aktiv = true
+schreibtakt = "10m"                         # abgeschlossene Fahrten so oft schreiben (1m bis 24h)
+clickhouse_benutzer = "editor"              # nur lesender Benutzer; Kennwort CLICKHOUSE_EDITOR_PASSWORT in .env
+max_dauer = "20s"                           # Zeitgrenze je Abfrage (1s bis 10m)
+max_speicher = 2147483648                   # Speichergrenze je Abfrage in Byte (64 MiB bis 64 GiB)
+gleichzeitig = 4                            # Abfragen zugleich (1 bis 64)
+zwischenspeicher = "10m"                    # Antworten je Frage wiederverwenden (0 bis 24h)
+zwischenspeicher_fest = "24h"               # Antworten zu festen Tagen so lange wiederverwenden (0 bis 7 Tage; nicht länger als zwischenspeicher: wie zwischenspeicher)
+zwischenspeicher_nachlauf = "6h"            # ein Tag ist fest, sobald der Faktenschreiber so lange über sein Ende hinaus geschrieben oder ihn abgeschlossen hat (0 bis 72h)
+zwischenspeicher_max_mb = 512              # Obergrenze für Schlüssel und Antworten im Zwischenspeicher, gemessen als JSON, im Arbeitsspeicher 0,7- bis 1,6-mal so viel; darüber fallen die ältesten heraus (1 bis 8192)
+max_zeitraum_tage = 366                     # längster Zeitraum einer Frage (1 bis 3660)
+max_zeilen = 5000                           # Zeilen je Antwort (10 bis 1000000)
+max_vorschlaege = 50                        # Vorschläge je Suche (1 bis 1000)
+suche_max_woerter = 5                       # Wörter je Suche, jedes muss passen; Linien auch über Halt und Gemeinde (1 bis 20)
+suche_vorrang = "Hbf|Hauptbahnhof"          # regulärer Ausdruck: bei gleichem Namensanfang stehen diese Werte in der Suche vorn; leer: aus
+suche_vorrang_vorsatz = 'S\+U |S |U '     # regulärer Ausdruck: davor erlaubt, damit „Berlin“ auch „S+U Berlin Hauptbahnhof“ vorn findet
+suche_gleich = ["Hbf|Hauptbahnhof|Bahnhof", "Bf|Bahnhof", "Str.|Straße"]  # gleichwertige Schreibweisen in der Suche („Kassel Hbf“ findet „Kassel Hauptbahnhof“, „Hbf Wismar“ findet „Wismar Bahnhof“)
+zeitzone = "Europe/Berlin"                  # Ortszeit für die Tagesgrenzen der Ursachen (IRIS)
+muster_verkehrsmittel = ["zug", "sbahn"]    # Verkehrsmittel für „Wo entsteht Verspätung“ und den Umstiegspuffer
+muster_schwelle = "1m"                      # Zuwachs zwischen zwei Halten ab dieser Größe zählt als entstanden (0 bis 30m)
+muster_anzahl = 12                          # so viele Abschnitte nennt „Wo entsteht Verspätung“ (1 bis 200)
+puffer_prozent = 80                         # Umstiegspuffer, der in so vielen Prozent der Fälle reicht (50 bis 99)
+mindestfahrten = 200                        # Zellen mit weniger Halten mit Echtzeit gelten als wenig Daten
+toleranz_vorgabe = "5m"                     # pünktlich bis zu dieser Verspätung (0 bis 1h)
+tageszeiten = ["Nacht|0-5", "Früh|5-7", "Berufsverkehr morgens|7-9", "Vormittag|9-12", "Mittag|12-15", "Berufsverkehr abends|15-19", "Abend|19-24"]
+# Verkehrsverbünde als Gebiete: "Kürzel|Name|Kreis;Kreis;…" mit den Kreisnamen der Aufzeichnung (Dimension Kreis).
+# Ein Kreis gehört zum ersten Verbund, der ihn nennt. Vorgabe: VBB, saarVV, VRS, VVS, VGN, VBN, VMT, VMS, KVV, HVV und MVV
+# nach den Wikipedia-Artikeln (12.10.2026); HVV und MVV nur im festen Kern. Weitere Verbünde hier ergänzen.
+# verbuende = ["VVS|Verkehrs- und Tarifverbund Stuttgart|Stadtkreis Stuttgart;Landkreis Böblingen;Landkreis Esslingen"]
+betreiber_namen = ["Nordwestmecklenburg|nahbus Nordwestmecklenburg", "Stadtbahn|SSB Stadtbahn", "Bus (SSB)|SSB Bus"]  # Anzeigenamen für Betreiber, "Name im Fahrplan|Anzeigename"
+linien_max = 3000                           # Listen im Überblick: höchstens so viele Zeilen (1 bis 50000)
+listen_dimensionen = ["linie", "betreiber"]  # nach diesen Dimensionen liefert /erkunden/linien eine Liste
+# Kürzel für die Suche, "Dimension|Kürzel|Wert;Wert" mit den Namen, wie die Anwendung sie zeigt
+# such_kuerzel = ["betreiber|BVG|Berliner Verkehrsbetriebe", "betreiber|KVB|Kölner VB"]
+max_dimensionen = 5                         # Dimensionen je Frage im Satz-Editor (1 bis 8)
+verspaetungsklassen = [2, 5, 10, 15, 30, 60] # Obergrenzen der Verspätungsklassen in Minuten, aufsteigend (1 bis 1440)
+vorlaufklassen = [5, 15, 30, 60, 120]       # Klassen „Verspätung wie lange vorher gemeldet“ in Minuten, aufsteigend
+grenzen_url = "https://sgx.geodatenzentrum.de/wfs_vg2500?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=vg2500:vg2500_lan&OUTPUTFORMAT=application/json&SRSNAME=EPSG:4326" # Landesgrenzen BKG VG2500
+gemeinden_url = "https://sgx.geodatenzentrum.de/wfs_vg250?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=vg250:vg250_gem&OUTPUTFORMAT=application/json&SRSNAME=EPSG:4326" # Gemeinden BKG VG250 (Felder ags, gen); leer: ohne Kreis und Gemeinde
+kreise_url = "https://sgx.geodatenzentrum.de/wfs_vg1000?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=vg1000:vg1000_krs&OUTPUTFORMAT=application/json&SRSNAME=EPSG:4326" # Namen der Kreise BKG VG1000 (Felder ags, gen, bez)
+grenzen_zeitlimit = "3m"                    # Zeitgrenze je Abruf der Grenzen (5s bis 30m)
+grenzen_versuche = 3                        # Versuche, bevor der Faktenschreiber ohne Grenzen startet (1 bis 20)
+grenzen_pause = "1m"                        # Pause zwischen zwei Versuchen (0 bis 1h)
+feiertage_url = "https://openholidaysapi.org/PublicHolidays?countryIsoCode=DE&languageIsoCode=DE&validFrom={von}&validTo={bis}" # Feiertage je Land; leer: ohne Tagesart
+ferien_url = "https://openholidaysapi.org/SchoolHolidays?countryIsoCode=DE&languageIsoCode=DE&validFrom={von}&validTo={bis}" # Schulferien je Land
+kalender_zeitlimit = "30s"                  # Zeitgrenze je Abruf des Kalenders (1s bis 10m)
+kalender_pause = "1h"                       # nach einem Fehler so lange kein neuer Abruf (0 bis 24h)
+wetter_quellen = ["dwd_warnungen"]          # Quellen in dwd_warnung für die Spalte wetter; leer: ohne Wetter
+wetter_dringlichkeit = ["Immediate"]        # zählende CAP-Dringlichkeiten (Vorabinformationen sind "Future")
+wetter_vorlauf = "72h"                      # Warnungen, so lange vor Tagesbeginn gesendet, zählen mit (0 bis 336h)
+schreib_stapel = 100000 # Zeilen je Einfügen (100 bis 10000000)
+vorlauf_schwelle = "1m"                     # Abweichung ab dieser Größe zählt für den Vorlauf der Meldung
+nachholen_je_runde = 1                      # Vortage je Runde nachholen (0 bis 31)
+neu_schreiben_max_tage = 31                 # höchstens so viele Tage je Auftrag „fakten-neu“ (1 bis 3660)
+ab_tag = "2026-10-06"                       # frühester Betriebstag für ankunft
+# Seite /erkunden: Kacheln, Verlauf, Bestenlisten, Karte und Pivot über ankunft
+erkunden_tage = 7                           # Vorgabe-Zeitraum in Tagen (1 bis max_zeitraum_tage)
+erkunden_dimensionen = ["gattung", "bereich", "bundesland", "landkreis", "gemeinde", "betreiber", "linie", "bahnhof", "tageszeit", "wochentag", "tagesart", "wetter", "echtzeitquelle"]
+liste_anzahl = 8                            # Werte je Bestenliste vor „mehr zeigen“ (1 bis liste_max)
+liste_max = 200                             # höchstens so viele Werte je Bestenliste (1 bis 10000)
+verlauf_stunden_tage = 3                    # Verlauf je Stunde bis zu so vielen Tagen, darüber je Tag (0 bis 31)
+karte_max_bahnhoefe = 5000                  # Bahnhöfe auf der Karte, die mit den meisten Halten zuerst (10 bis 100000)
+orte_anzahl = 400                           # Überblick im Expertenmodus: so viele Gemeinden mit den meisten Halten auf der Karte (1 bis 20000)
+linienverlauf_richtungen = 2               # Verspätung entlang der Linie: so viele Richtungen, die mit den meisten Fahrten (1 bis 20)
+linienverlauf_min_fahrten = 3              # eine Richtung braucht so viele Fahrten im Zeitraum (1 bis 100000)
+zusammenhang_min_halte = 1000              # Wetter, Ferien und Pünktlichkeit: eine Gruppe braucht so viele Halte
+woche_min_halte = 500                      # Muster über die Woche: eine Stunde eines Wochentags braucht so viele Halte
+zahlen_frueh_min = 30                      # Abdeckung je Quelle: mehr als so viele Minuten zu früh gilt als Ausreißer (1 bis 1440)
+zahlen_tage = 60                           # Sicht „Zahlen“: Verlauf über so viele Tage bis zum gewählten (1 bis 3660)
+zahlen_klassen_min = [15, 30, 60]          # Stufen der Verspätung in Minuten über der Toleranz, aufsteigend
+zahlen_spitze_max_min = 600                # größte Verspätung des Tages nur bis hierhin, darüber gelten Werte als Fehler der Quelle (1 bis 100000)
+zahlen_dauer_stunden = [1, 6, 24, 72]      # Stufen der Ausfalldauer von Aufzügen und Rolltreppen in Stunden, aufsteigend
+zahlen_bahnhoefe = 12                      # so viele Bahnhöfe mit den meisten Ausfällen nennt die Sicht (1 bis 200)
+netz_max_halte = 3000                       # Halte der Auswahl auf der Karte (Bahnhof, Linie, Zug), die meistbefahrenen (1 bis 100000)
+netz_max_kanten = 6000                      # Strecken zwischen aufeinanderfolgenden Halten der Auswahl (1 bis 1000000)
+netz_max_planzeilen = 200000               # Zeilen der Laufwege aus dem Fahrplan je Abfrage (100 bis 10000000)
+netz_max_verlaeufe = 500                   # so viele Verläufe (shapes) liest eine Abfrage für Wege abseits der Gleise, die meistgefahrenen (0 bis 100000, 0: keine)
+netz_gleis_stufe = 0                       # Stufe der Streckendatei für Wege auf Gleisen, 0 am feinsten (0 bis 10)
+netz_namen_tage = 7                        # Namen der Linien laut Fahrplan aus den Ankünften so vieler Tage bis zum gewählten, „25“ heißt dort „ICE 25“ (1 bis 60)
+netz_umweg_prozent = 160                   # Weg über durchfahrene Bahnhöfe höchstens so viel Prozent der Luftlinie (100 bis 1000)
+netz_gleis_suche_max = 20000               # so viele Bahnhöfe besucht die Suche nach diesem Weg höchstens, 0: aus (0 bis 1000000)
+netz_verlauf_toleranz_m = 5                # Meter: Wege werden so weit vereinfacht; kleiner zeichnet genauer, braucht mehr Daten (0 bis 10000)
+netz_fahrplan = "delfi_original_gtfs"      # Fahrplan für die Laufwege auf der Karte (Spalte quelle in ankunft)
+netz_laufweg_dimensionen = ["linie", "zugnummer"]  # Auswahl in diesen Dimensionen zeigt den ganzen Laufweg, sonst nur die Halte der Auswahl
+pivot_dimensionen = ["tag", "monat", "kalenderwoche", "wochentag", "werktag", "tagesart", "feiertag", "ferien", "wetter", "wetter_ereignis", "stunde", "tageszeit", "uhrzeit", "gattung", "bereich", "verkehrsmittel", "bundesland", "landkreis", "gemeinde", "betreiber", "linie", "zugnummer", "richtung", "bahnhof", "lage", "status", "verspaetungsklasse", "vorlaufklasse", "echtzeit", "echtzeitquelle"]
+pivot_max_zeilen = 200000                   # vorsummierte Zeilen je Pivot (100 bis 5000000); darüber Filter enger setzen
+parallel_je_anfrage = 4                     # Teilabfragen einer Anfrage nebeneinander (1 bis 64, höchstens gleichzeitig)
+warten = "10s"                              # so lange auf einen freien Platz warten, sonst „belegt“ (0 bis 1m)
+verdichten = true                           # ankunft_linie und ankunft_bahnhof je Tag bauen und für /erkunden nutzen (schneller)
+perspective_url = "https://cdn.jsdelivr.net/npm/@perspective-dev/{paket}@5.5.1"  # Perspective-Pakete; {paket}: client, viewer, viewer-datagrid, viewer-charts
+# Darstellung der Anwendung unter /
+ansicht_gut_ab = 92                         # Pünktlichkeit in %, ab der eine Stunde oder ein Bahnhof als „läuft rund“ gilt (1 bis 100)
+ansicht_mittel_ab = 85                      # darunter „schwierig“, dazwischen „etwas zäh“ (0 bis ansicht_gut_ab)
+ansicht_min_halte_stunde = 2000             # ohne Filter braucht eine Stunde so viele Halte je Tag für eine Aussage (0 bis 10 Mio.)
+ansicht_min_halte_auswahl = 8               # mit Auswahl (Bahnhof, Linie, Verkehrsmittel …) braucht eine Stunde so viele Halte je Tag für „Wann es gut läuft“ (1 bis 100000)
+ansicht_stunden_von = 6                     # „am ruhigsten“ und „am zähesten“ ab dieser Stunde … (0 bis 22)
+ansicht_stunden_bis = 22                    # … bis zu dieser Stunde (2 bis 24, mindestens zwei Stunden nach ansicht_stunden_von)
+ansicht_umsteige_muster = "Hbf|Hauptbahnhof"  # regulärer Ausdruck für Umsteigeknoten beim Puffer-Vorschlag
+ansicht_heute_ab_stunde = 12                # ab dieser Stunde zeigt die Anwendung den laufenden Tag, vorher den Vortag (0 bis 24)
+ansicht_lage_stunde = 8                     # Uhrzeit der Lage für einen vergangenen Tag (0 bis 23)
+ansicht_name = "ÖPNV Fahrtenschreiber"      # Name der Anwendung in Seitentitel, Quellenangaben, Feeds und Mails (1 bis 60 Zeichen)
+seo_adresse = "https://oepnv.net"           # Hauptadresse ohne / am Ende: Kanon für Suchmaschinen, Links beim Teilen, Sitemap
+seo_titel = "Bus und Bahn in Deutschland, Fahrt für Fahrt in Daten"  # Titel der Startseite nach dem Namen (1 bis 120 Zeichen)
+seo_beschreibung = "Lass die Daten sprechen: Jede Fahrt von Bus und Bahn in Deutschland, aufgezeichnet und ausgewertet. So zuverlässig fährt der öffentliche Verkehr, Tag für Tag und Ort für Ort."  # (1 bis 300 Zeichen)
+quellcode_url = "https://github.com/brightcolor/oepnv.net"  # Quellcode der laufenden Fassung; bei veränderter Fassung auf den eigenen Quellcode zeigen (AGPL-3.0 Abschnitt 13)
+seo_motto = "Lass die Daten sprechen."     # Leitsatz auf Vorschaubildern und in Beschreibungen beim Teilen (1 bis 80 Zeichen)
+teilen_text_max = 140                       # eigener Text beim Teilen: höchstens so viele Zeichen (0 bis 500, 0: ohne eigenen Text)
+teilen_max_laenge = 4000                    # Teilen-Link: höchstens so viele Zeichen für Ansicht und Text (256 bis 16000)
+teilen_bilder = 300                         # so viele Vorschaubilder bleiben im Speicher (0 bis 10000)
+teilen_cache_frisch = "5m"                  # Vorschaubilder mit dem laufenden Tag: so lange zwischenspeichern (0 bis 24h)
+teilen_cache_alt = "24h"                    # Vorschaubilder abgeschlossener Tage (0 bis 8760h)
+teilen_ort_dimensionen = ["bahnhof", "gemeinde", "linie", "zugnummer"]  # Filter auf diese Dimensionen nennt das Vorschaubild als Ort
+ansicht_zahlen_tabellen = 8                 # Sicht „Zahlen“: so viele Tabellen der Datenbank (die größten) nennt „Woher die Daten kommen“ (1 bis 100)
+ansicht_lade_protokoll_ab_ms = 400          # Überblick: das Ladeprotokoll erscheint, wenn das Laden länger dauert (0 bis 60000)
+ansicht_lade_protokoll_nachlauf_ms = 1200   # … und bleibt nach der letzten Antwort noch so lange stehen (0 bis 60000)
+ansicht_lade_fenster_ab_ms = 3000           # alle Sichten: das Ladefenster mit den laufenden Abfragen erscheint, wenn eine Ladung länger dauert (0 bis 600000)
+ansicht_lade_fenster_nachlauf_ms = 800      # … und zeigt nach der letzten Antwort noch so lange „Alles geladen“ (0 bis 60000)
+ansicht_orte_stufen = ["0:12", "6:30", "7:70", "8:150", "9:300", "10:400"]  # Überblick im Expertenmodus: Fähnchen "Zoom:Anzahl", ab dem Zoom so viele der größten Orte
+ansicht_orte_faehnchen_max = 40             # … höchstens so viele Fähnchen zugleich (0 bis 500)
+ansicht_orte_welle_ms = 2400                # so lange läuft die Welle, mit der die Orte von Nord nach Süd erscheinen (0 bis 20000, 0: ohne)
+ansicht_orte_neigung = 55                   # 3D: Neigung der Karte in Grad (0 bis 85)
+ansicht_orte_drehung = -12                  # 3D: Drehung der Karte in Grad (-180 bis 180)
+ansicht_orte_saeule_m = 3000                # 3D: halbe Breite der Säule des größten Orts in Metern (100 bis 50000)
+ansicht_orte_hoehe_m = 2500                 # 3D: Meter Säule je Prozentpunkt unpünktlicher Halte (0 bis 100000)
+# Puls der Bahnhöfe im Überblick des Expertenmodus: Ring je Bahnhof im Takt seiner Ankünfte, Fluss auf den Abschnitten
+ansicht_puls_ab_zoom = 10                   # ab diesem Zoom (5 bis 17)
+ansicht_puls_zeitraffer = 60                # so viel schneller als die echten Ankünfte (1 bis 3600)
+ansicht_puls_auffrischen = "1m"             # live: so oft die Lage neu holen (10s bis 10m)
+ansicht_puls_kuerzester_takt = "350ms"      # schneller geht kein Ring auf, auch an großen Bahnhöfen (100ms bis 10s)
+ansicht_puls_stufen = [2, 5]                # mittlere Verspätung in min: bis 2 gut, bis 5 mittel, darüber zäh
+ansicht_puls_takt = [4, 12]                 # Fahrten je Abschnitt im Fenster: Grenzen für langsamen, mittleren, schnellen Fluss
+# Gelände im 3D-Modus; leere Adresse schaltet es ab
+ansicht_gelaende_kacheln = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+ansicht_gelaende_kodierung = "terrarium"    # terrarium oder mapbox
+ansicht_gelaende_max_zoom = 12              # höchster Zoom der Höhenkacheln (1 bis 15)
+ansicht_gelaende_ueberhoehung = 1.5         # Höhen mal diesen Faktor (0.5 bis 5)
+ansicht_gelaende_schummerung = 0.8          # Stärke der Schummerung, Licht und Schatten der Hänge (0 bis 1)
+ansicht_gelaende_quelle = "Geländehöhen: Mapzen Terrain Tiles (AWS Open Data), u. a. SRTM und EU-DEM (Copernicus)"
+ansicht_orte_hinweis = "fahrtenschreiber-3d-gesehen"  # 3D: der Knopf pulsiert bis zum ersten Klick; unter diesem Namen merkt sich der Browser den Klick (leer: nie pulsieren)
+ansicht_suche_dimensionen = ["bahnhof|Bahnhöfe|in", "gemeinde|Orte|in", "verbund|Verkehrsverbünde|im", "betreiber|Verkehrsunternehmen|bei", "landkreis|Kreise|in", "linie|Linien|auf der Linie", "zugnummer|Züge|mit"]  # Suche: "Dimension|Überschrift|Vorwort im Satz"
+ansicht_linien_bei = ["verbund", "betreiber", "landkreis", "bundesland", "gemeinde"]  # „Alle Linien“ im Überblick bei diesen Auswahlen
+ansicht_linien_seite = 40                   # Listen im Überblick zeigen zuerst so viele Zeilen (1 bis 10000)
+ansicht_anlagen_seite = 50                 # Liste „Gerade außer Betrieb“ zeigt zuerst so viele Zeilen (1 bis 10000)
+ansicht_zahlen_live_ms = 3000               # „Zahlen“ holt die Livezahlen (Datenpunkte, Quellen, Tabellen) so oft in Millisekunden; 0 schaltet ab (sonst 1000 bis 600000)
+ansicht_zahlen_auffrischen_s = 60           # „Zahlen“ lädt alle Abschnitte so oft neu in Sekunden; 0 schaltet ab (sonst 10 bis 86400)
+# Listen im Überblick, "Dimension|Mehrzahl|Spaltenkopf|bei;bei"; bei: gewählte Dimension oder deutschland (nichts gewählt)
+ansicht_listen = ["betreiber|Verkehrsunternehmen|Unternehmen|deutschland;verbund;landkreis;bundesland;gemeinde", "linie|Linien|Linie|verbund;betreiber;landkreis;bundesland;gemeinde"]
+ansicht_lade_fenster_ohne = ["/editor/werte", "/karte/namen"]  # Pfade, die das Ladefenster nie auslösen: Suche beim Tippen, Namen auf der Karte
+ansicht_tafel_auffrischen_s = 60            # Bahntafel für „jetzt“: so oft in Sekunden neu laden (10 bis 3600)
+ansicht_waechter_zeilen = 8                 # Aufzug-Wächter: so viele Wechsel zeigt der Hinweis „Seit deinem letzten Besuch“ (1 bis 100)
+ansicht_strecken_max = 10                   # „Meine Strecken“: so viele lassen sich im Browser merken (1 bis 100)
+ansicht_reise_versuche = 5                  # Sicht „Reise“: so oft fragt die Seite nach einem Netzfehler erneut nach dem Stand (0 bis 100)
+ansicht_reise_pause_ms = 2000               # … mit dieser Pause in Millisekunden (0 bis 60000)
+ansicht_reise_protokoll_zeilen = 8          # Sicht „Reise“: so viele Zeilen zeigt das Rechenprotokoll während der Rechnung (1 bis 100)
+ansicht_zahlen_farben = 9                   # so viele der häufigsten Gattungen bekommen in „Was fuhr“ eine eigene Farbe, die übrigen grau (0 bis 10)
+ansicht_zahlen_tage_beschriftet = 14        # bis zu so vielen Tagen trägt „Tag für Tag“ an jeder Säule Wert und Wochentag (1 bis 366)
+ansicht_toleranzen = [1, 2, 3, 5, 10, 15]   # wählbare Werte „pünktlich bis“ in Minuten; toleranz_vorgabe muss darunter sein
+ansicht_zeitraeume = [7, 30]                # Schnellwahl für Zeiträume in Tagen (1 bis max_zeitraum_tage)
+ansicht_wiederholen = 6                     # so oft fragt die Seite nach einer Zeitüberschreitung erneut (0 bis 50)
+ansicht_wiederholen_nach = "8s"             # Pause vor dem nächsten Versuch (1s bis 5m)
+ansicht_suche_treffer = 5                   # Vorschläge je Art (Bahnhof, Ort, Linie) in der Suche (1 bis 50)
+ansicht_suche_verzug = "250ms"              # nach dem letzten Tastendruck so lange warten, dann suchen (0 bis 5s)
+ansicht_suche_min_zeichen = 2               # die Suche beginnt ab so vielen Zeichen (1 bis 10)
+ansicht_ursachen_anzahl = 6                 # Gruppen in „Warum es hakt“ (1 bis 20)
+ansicht_strecken_anzahl = 6                 # Abschnitte in „Wo Verspätung entsteht“ (1 bis muster_anzahl)
+ansicht_marken_anzahl = 3                   # Abschnitte mit Nummer auf der Karte (0 bis ansicht_strecken_anzahl)
+ansicht_ort_bahnhoefe = 300                 # beim Einpassen eines Orts zählen höchstens so viele Bahnhöfe (1 bis 100000)
+ansicht_karte_rand = 48                     # Rand in Pixeln beim Einpassen (0 bis 400)
+ansicht_karte_max_zoom = 12                 # höchstens so nah beim Einpassen eines Orts (5 bis 17)
+ansicht_abschnitt_max_zoom = 13             # höchstens so nah beim Einpassen eines Abschnitts (5 bis 17)
+ansicht_gleis_selten = 100                  # wechselt seltener als jeder so vielte Zug das Gleis, heißt es „fast alle am geplanten Gleis“ (2 bis 100000)
+ansicht_linie_tage = 28                     # Rückblick des Linien-Steckbriefs in Tagen bis zum gewählten Tag (1 bis max_zeitraum_tage)
+ansicht_linie_wochentage = 5                # so viele verschiedene Wochentage braucht der Vergleich der Wochentage (1 bis 7)
+ansicht_linie_bahnhoefe = 3                 # so viele Bahnhöfe nennt der Steckbrief unter „am häufigsten zu spät“ (1 bis 50)
+ansicht_linie_min_halte = 20                # Stunde, Wochentag oder Bahnhof zählt im Steckbrief ab so vielen Halten (1 bis 100000)
+ansicht_verbindungen_anzahl = 100           # so viele Linien nennt „Verbindungen“ an einem Bahnhof oder Halt, Fernverkehr zuerst (1 bis 200)
+ansicht_halte_anzahl = 60                   # so viele Halte nennt die Liste „Halte“ einer Linie, eines Zugs oder Orts (1 bis 1000)
+ansicht_suche_zug_muster = '(^|\s)\d+(\s|$)'  # passt der Suchtext, sucht die Seite auch Züge (Vorgabe: ein Wort nur aus Ziffern, etwa „RE8 62005“)
+ansicht_vergleich_vorgabe = 7                # Vergleich in der Lage: der zweite Tag liegt beim Einschalten so viele Tage vor dem gewählten (1 bis 366)
+ansicht_vergleich_abstaende = [1, 7]       # Schnellwahl für den zweiten Tag, Tage vor dem gewählten: 1 = Vortag, 7 = Vorwoche (je 1 bis 366, leer = ohne Schnellwahl)
+ansicht_vergleich_schritt = 5              # der Schieber zwischen den Tagen rückt je Pfeiltaste so viele Prozent der Kartenbreite (1 bis 50)
+ansicht_vergleich_art = "senkrecht"          # Art des Vergleichs beim Einschalten: senkrecht (links/rechts), waagerecht (oben/unten), nebeneinander, unterschiede
+# Vergleichsart „Unterschiede“: eine Karte mit den Halten, deren Wert sich zwischen den Tagen um mindestens die Schwelle unterscheidet
+ansicht_unterschied_kennzahl = "verspaetung"  # verspaetung (Mittel in min), ausfaelle oder ankuenfte
+ansicht_unterschied_messung = "absolut"     # absolut (Einheit der Kennzahl) oder relativ (Prozent des zweiten Tags)
+ansicht_unterschied_absolut = 2.0           # Schwelle für „absolut“ (0 bis 10000)
+ansicht_unterschied_relativ = 50.0          # Schwelle für „relativ“ in Prozent (0 bis 10000)
+ansicht_unterschied_richtung = "beide"      # mehr, weniger oder beide
+ansicht_unterschied_min_ankuenfte = 3       # ein Halt zählt mit so vielen Ankünften an beiden Tagen (1 bis 10000)
+ansicht_unterschied_basis_min = 1.0        # „relativ“ braucht am zweiten Tag mindestens diesen Wert (0,01 bis 10000)
+ansicht_unterschied_liste = 10              # so viele Halte nennt die Liste der größten Unterschiede (0 bis 100)
+ansicht_warnungen_aktuell = "1h"           # NINA kennt nur den aktuellen Stand: Warnungen erscheinen auf einer Karte, deren Zeitpunkt höchstens so weit von jetzt liegt (0 bis 7 Tage)
+# Aufzüge und Rolltreppen
+anlagen_quellen = ["fasta"]                 # Quellen der Statusmeldungen, die zählen
+anlagen_ausfall = ["INACTIVE", "notAvailable"]  # Status, die „außer Betrieb“ bedeuten
+anlagen_betrieb = ["ACTIVE", "available"]   # Status, die „in Betrieb“ bedeuten; alle übrigen gelten als unbekannt
+anlagen_typen = ["ELEVATOR|Aufzug|Aufzüge", "ESCALATOR|Rolltreppe|Rolltreppen"]  # gezeigte Typen: "TYP|Name|Mehrzahl"
+anlagen_feed_tage = 14                     # Aufzug-Wächter: Wechsel der letzten so vielen Tage (1 bis 366)
+anlagen_feed_max = 50                      # höchstens so viele Meldungen im Feed (1 bis 1000)
+anlagen_umkreis = 400                       # Anlagen in so vielen Metern um einen Bahnhof gehören zu ihm (50 bis 5000)
+anlagen_gruende = ["under construction|Bauarbeiten", "under maintenance|Wartung", "monitoring disrupted|Meldung gestört", "monitoring not available|Meldung gestört", "not monitored|ohne Meldung", "not available|nicht verfügbar"]  # Grund eines Ausfalls auf Deutsch
+anlagen_verlauf_schritt = "1h"              # Verlauf der Ausfälle: so groß ist ein Schritt (5m bis 24h)
+anlagen_verlauf_punkte = 400                # höchstens so viele Punkte im Verlauf; bei mehr wird der Schritt größer (10 bis 5000)
+anlagen_neu_stunden = 24                    # „neu ausgefallen“ und „wieder in Betrieb“ zählen die letzten so vielen Stunden (1 bis 720)
+anlagen_top = 10                            # Listen der längsten und häufigsten Ausfälle: so viele Zeilen (1 bis 100)
+anlagen_liste_max = 1000                    # Liste der aktuellen Ausfälle: höchstens so viele Zeilen (10 bis 20000)
+anlagen_netz_tage = 7                       # Bahnhöfe mit Ankünften in den letzten so vielen Tagen zeigen einen Link zur Auswertung (1 bis 90)
+anlagen_bahnhof_min = 3                    # Rangliste „relativ“: nur Bahnhöfe mit mindestens so vielen Anlagen des Typs (1 bis 100)
+# Gleiswechsel
+gleiswechsel_min_halte = 200                # Bahnhöfe mit weniger Halten im Zeitraum stehen nicht in der Liste (1 bis 1 Mio.)
+gleiswechsel_anzahl = 10                    # so viele Bahnhöfe nennt die Liste (1 bis 200)
+gleiswechsel_umkreis = 400                  # IRIS-Stationen in so vielen Metern um einen Bahnhof gehören zu ihm (50 bis 5000)
+# Leihräder und Roller
+leih_rueckblick = "24h"                     # so weit zurück gilt die jüngste Meldung eines Fahrzeugs als Bestand (10m bis 168h)
+leih_umkreis = 300                          # Fahrzeuge in so vielen Metern um einen Halt oder Bahnhof zählen (25 bis 3000)
+leih_arten = ["Rad|Räder|bicycle,bike,nextbike,callabike,cab:,fifteen", "Roller|Roller|scooter,voi,bolt,zeus.city,yimi,lime,tier"]  # erste passende Art gilt
+leih_sonst = "Leihfahrzeug|Leihfahrzeuge"   # Name für Fahrzeuge ohne passendes Muster
+leih_raster = 40                            # Felder über die Breite des Kartenausschnitts (4 bis 400)
+leih_max_breite_km = 80                     # breitere Ausschnitte zeigen keine Leihfahrzeuge (1 bis 2000)
+leih_ab_zoom = 11                           # die Karte fragt Leihfahrzeuge ab dieser Zoomstufe ab (3 bis 17)
+leih_stunden = [8, 12, 17]                  # Stunden des Tagesprofils am Bahnhof (0 bis 23)
+wetter_fenster = "30m"                      # Wetter in der Lage: Ankünfte in diesem Fenster um den Zeitpunkt zeigen die DWD-Warnungen ihrer Gemeinde (1m bis 6h)
+wetter_schwere = ["Minor", "Moderate", "Severe", "Extreme"]  # CAP-Schweren, die die Karte zeigt, von leicht nach ernst
+
+[speicher]
+warnschwelle = 85                           # Meldung ab dieser Belegung in Prozent (50 bis 99)
+notschwelle = 95                            # dringende Meldung und /health gestört ab dieser Belegung (warnschwelle bis 99)
+pruefabstand = "1m"                         # Abstand der Belegungsprüfung (5s bis 1h)
+
+[benachrichtigung]
+ziele = []                                  # etwa ["ntfy:https://ntfy.example.org/fahrtenschreiber", "mail:betrieb@example.org"]
+smtp_server = ""                            # host:port, nötig für mail:-Ziele; Zugang über SMTP_BENUTZER und SMTP_PASSWORT
+smtp_absender = ""
+wiederholsperre = "1h"                      # gleiche Meldung höchstens einmal in diesem Abstand (1m bis 7 Tage)
+# Warnung bei Ausfall einer Quelle: die Auskunft meldet über die ziele, wenn eine dieser Quellen länger als
+# stillstand_nach nichts Neues abgelegt hat, und noch einmal, sobald wieder Daten kommen. Inaktive Quellen
+# übergeht der Wächter; leere Liste: aus. Echtzeit (GTFS-RT), iris und Aufzugsquellen werden erkannt.
+stillstand_quellen = ["delfi_original_rt", "vbb_rt", "vbn_rt", "iris", "fasta"]
+stillstand_nach = "30m"                     # ab so langer Stille gilt eine Quelle als ausgefallen (1m bis 7 Tage)
+# eigene Schwelle für einzelne Quellen aus stillstand_quellen (je 1m bis 7 Tage, höchstens stillstand_rueckschau);
+# VBB liefert immer wieder 30 bis 65 min lang eine leere Antwort. Zum Aufheben vbb_rt = "30m" setzen.
+stillstand_nach_je_quelle = { vbb_rt = "90m" }
+stillstand_pruefabstand = "5m"              # so oft sieht der Wächter nach (10s bis 24h)
+stillstand_rueckschau = "24h"               # so weit sieht er zurück; ältere letzte Daten heißen „unbekannt“ (stillstand_nach bis 30 Tage)
+
+# format: Parser im Verarbeiter (gtfs | gtfs-rt | iris | gbfs | autobahn | dwd-cap | siri-fm | fasta | netex |
+# dokument | leer). Vorgabe: gtfs für delfi_gtfs, delfi_original_gtfs, vbn_gtfs, nahsh_gtfs, regional_gtfs, db_gtfs; gtfs-rt für gtfsde_rt, delfi_original_rt, vbb_rt, vbn_rt, db_gtfs_rt;
+# iris für iris; gbfs für gbfs_de, callabike, callabike_stammdaten; autobahn; dwd-cap für dwd_warnungen;
+# siri-fm für openstation_siri; fasta; netex für openstation_netex; dokument (Antwort als Text bei Änderung)
+# für stada, ris_stations, ris_stationsdetails, iris_stationen, nina. Quellen ohne Format liefern nur Betriebsereignisse.
+# gross: Datensätze der Quelle einzeln nacheinander verarbeiten (Vorgabe true für delfi_gtfs, delfi_original_gtfs, vbn_gtfs, nahsh_gtfs,
+# regional_gtfs, db_gtfs, openstation_netex). Quellen mit einem Datensatz ab verarbeiter.gross_ab gelten ab dann von selbst als groß.
+# Jede Quelle: aktiv, art (einfach | iris), urls, zerlegung (keiner | protobuf | zip | iris-xml | xml:<Element>[,<Element>…]),
+# kompression (zstd | keine; keine für bereits komprimierte Formate wie Zip),
+# inhalt_abgleich (nur zerlegung = zip: nachts inhaltsgleich ablegen, siehe rohspeicher.inhalt_*; Vorgabe true),
+# antwort_abgleich (große Echtzeit-Antworten nachts als Unterschied zur vorigen, siehe rohspeicher.antwort_*; Vorgabe true
+# für delfi_original_rt, vbb_rt, vbn_rt; schließt inhalt_abgleich aus),
+# zugang ("" | db), intervall (1s bis 24h), budget_pro_tag (0 = ohne Grenze), max_pro_minute (0 = ohne Grenze),
+# wiederholungen (0 bis 20), wiederholungs_pause (Basis der Verdopplung), schutzschalter_nach (Fehlschläge in Folge),
+# schutzschalter_pause (Pause nach offenem Schutzschalter, zugleich größte Wiederholungspause),
+# kontingent_je_host (Vorgabe true: meldet ein Host eine Abrufgrenze (429), pausieren nur die Abrufe an diesen Host;
+# die ganze Quelle pausiert mit Lücke und Meldung erst, wenn alle ihre Abrufe an pausierte Hosts gehen. false: jede
+# Abrufgrenze pausiert die ganze Quelle).
+
+[quellen.delfi_gtfs]                        # bundesweiter Sollfahrplan
+aktiv = true
+zerlegung = "zip"
+kompression = "keine"
+intervall = "6h"
+urls = ["https://download.gtfs.de/germany/free/latest.zip"]
+
+[quellen.gtfsde_rt]                         # bundesweite Echtzeit (TripUpdates, ServiceAlerts)
+aktiv = true
+zerlegung = "protobuf"
+intervall = "10s"
+urls = ["https://realtime.gtfs.de/realtime-free.pb"]
+
+[quellen.db_gtfs]                           # GTFS der DB; URLs und Schlüssel über ris-gtfs@deutschebahn.com
+aktiv = false
+zerlegung = "zip"
+kompression = "keine"
+zugang = "db"
+intervall = "5m"
+
+[quellen.db_gtfs_rt]                        # GTFS-RT der DB (Fernverkehr, DB Regio, S-Bahnen); URLs nach Anmeldung eintragen
+aktiv = false
+zerlegung = "protobuf"
+zugang = "db"
+intervall = "20s"
+
+[quellen.iris]                              # IRIS ohne Schlüssel (Quelle von Kriesel): fchg je Bahnhof rotierend, plan je Bahnhof und Stunde
+aktiv = true
+art = "iris"
+zerlegung = "iris-xml"
+intervall = "1s"                            # Takt; je Takt pro_takt Bahnhöfe
+pro_takt = 10
+max_pro_minute = 600                        # inoffizielle Schnittstelle: maßvoll abrufen
+basis_url = "https://iris.noncd.db.de/iris-tts/timetable"
+bahnhofsliste = ["iris"]                    # "iris" = Stationsliste aus IRIS, "stada" = aus StaDa (Schlüssel nötig), dazu EVA-Nummern
+bahnhofsfilter = "db"                       # "db" = nur Stationen mit db="true", "alle" = auch Bus- und Fremdhalte
+bahnhofsliste_abstand = "24h"               # so oft wird die Bahnhofsliste neu geladen
+plan_vorlauf_stunden = 2                    # Plan für aktuelle Stunde plus so viele folgende; muss die Umlaufzeit der Rotation abdecken
+
+[quellen.iris_stationen]                    # Stationsliste von IRIS als eigene Aufzeichnung
+aktiv = true
+zerlegung = "xml:station"
+intervall = "24h"
+urls = ["https://iris.noncd.db.de/iris-tts/timetable/station/*"]
+
+[quellen.vbb_rt]                            # Echtzeit Berlin-Brandenburg
+aktiv = true
+zerlegung = "protobuf"
+intervall = "30s"
+urls = ["https://production.gtfsrt.vbb.de/data"]
+
+[quellen.delfi_original_gtfs]               # DELFI-Sollfahrplan von opendata-oepnv.de (CC-BY 4.0), rund 530 MB, wöchentlich neu
+aktiv = true
+zerlegung = "zip"
+kompression = "keine"
+intervall = "24h"
+urls = ["https://www.opendata-oepnv.de/ht/de/datensaetze/sharing?tx_vrrkit_view%5Bsharing%5D=eyJkYXRhc2V0IjoiZGV1dHNjaGxhbmR3ZWl0ZS1zb2xsZmFocnBsYW5kYXRlbi1ndGZzIn0"]
+
+[quellen.delfi_original_rt]                 # DELFI-Echtzeit passend zum DELFI-Sollfahrplan (CC-BY-SA 4.0), Spiegel des MOTIS-Projekts
+aktiv = true
+zerlegung = "protobuf"
+intervall = "1m"                            # der Spiegel baut die Datei je Abruf neu (rund 11 MB); bitte nicht häufiger
+urls = ["https://germany.motis-project.org/gtfsrt"]
+
+[quellen.vbn_gtfs]                          # VBN/connect (Bremen, Niedersachsen): Sollfahrplan (CC-BY-SA 4.0)
+aktiv = true
+zerlegung = "zip"
+kompression = "keine"
+intervall = "24h"
+urls = ["https://www.connect-info.net/opendata/gtfs/connect-nds-lowlevel/eyqasqtsse"]
+
+[quellen.nahsh_gtfs]                        # NAH.SH (Schleswig-Holstein): Sollfahrplan (CC-BY 4.0), Ersatz fehlender Sollzeiten
+aktiv = true
+zerlegung = "zip"
+kompression = "keine"
+intervall = "24h"
+urls = ["https://www.connect-info.net/opendata/gtfs/nah.sh/rjqfrkqhgu"]
+
+[quellen.vbn_rt]                            # VBN/connect: Echtzeit (CC-BY-SA 4.0)
+aktiv = true
+zerlegung = "protobuf"
+intervall = "30s"
+urls = ["http://gtfsr.vbn.de/gtfsr_connect.bin"]
+
+[quellen.regional_gtfs]                     # Sollfahrpläne der Verbünde; urls: Vorgabe mit 17 Adressen (internal/einstellungen/vorgaben.go)
+aktiv = true
+zerlegung = "zip"
+kompression = "keine"
+intervall = "24h"
+
+# Art "vorlage": index_url abrufen, mit index_muster (eine Klammergruppe) Schlüssel herauslesen,
+# je Schlüssel und je Eintrag in urls eine URL bilden ({schluessel}). index_abstand: so oft wird die
+# Übersicht neu geladen. nur_neue = true: jede URL nur einmal erfolgreich abrufen (unveränderliche Dateien).
+# rotieren = true: je Takt nur pro_takt URLs, die mit dem ältesten Versuch zuerst (für knappe Kontingente).
+
+[quellen.autobahn]                          # Autobahn GmbH: Baustellen, Warnungen, Sperrungen, Ladesäulen, Lkw-Parkplätze, Webcams
+aktiv = true
+art = "vorlage"
+intervall = "15m"
+index_url = "https://verkehr.autobahn.de/o/autobahn/"
+index_muster = '"(A[0-9][^"]*)"'
+urls = [
+  "https://verkehr.autobahn.de/o/autobahn/{schluessel}/services/roadworks",
+  "https://verkehr.autobahn.de/o/autobahn/{schluessel}/services/warning",
+  "https://verkehr.autobahn.de/o/autobahn/{schluessel}/services/closure",
+  "https://verkehr.autobahn.de/o/autobahn/{schluessel}/services/electric_charging_station",
+  "https://verkehr.autobahn.de/o/autobahn/{schluessel}/services/parking_lorry",
+  "https://verkehr.autobahn.de/o/autobahn/{schluessel}/services/webcam",
+]
+
+[quellen.callabike]                         # Call a Bike (GBFS 3.0, MobiData BW, ohne Schlüssel): Räder und Stationen
+aktiv = true
+intervall = "4m"                            # ttl der Feeds ist 240 s
+urls = [
+  "https://api.mobidata-bw.de/sharing/gbfs/v3/callabike/vehicle_status",
+  "https://api.mobidata-bw.de/sharing/gbfs/v3/callabike/station_status",
+]
+
+[quellen.callabike_stammdaten]              # Call a Bike: Stationen, System, Fahrzeugtypen
+aktiv = true
+intervall = "24h"
+urls = [
+  "https://api.mobidata-bw.de/sharing/gbfs/v3/callabike/station_information",
+  "https://api.mobidata-bw.de/sharing/gbfs/v3/callabike/system_information",
+  "https://api.mobidata-bw.de/sharing/gbfs/v3/callabike/vehicle_types",
+]
+
+# Art "gbfs": alle Sharing-Systeme der Länder aus dem GBFS-Katalog (index_url), ohne Systeme mit
+# Anmeldung. Feeds aus gbfs_haeufig in jedem Takt, alle übrigen (außer gbfs_ausschluss) im Abstand
+# gbfs_selten_abstand. Katalog und gbfs.json je System werden im Abstand index_abstand neu gelesen.
+
+[quellen.gbfs_de]                           # Räder, Scooter, Autos aller offenen Systeme in Deutschland
+aktiv = true
+art = "gbfs"
+intervall = "5m"                            # gemessen: rund 1 MB je Runde nach Abgleich und Kompression
+zerlegung = "json:vehicles,bikes,stations,vehicle_types,plans,regions,alerts,features"
+index_url = "https://raw.githubusercontent.com/MobilityData/gbfs/master/systems.csv"
+index_abstand = "24h"
+gbfs_laender = ["DE"]
+gbfs_haeufig = ["vehicle_status", "free_bike_status", "station_status", "system_alerts"]
+gbfs_ausschluss = ["gbfs", "gbfs_versions"]
+gbfs_selten_abstand = "24h"
+wiederholungen = 1
+schutzschalter_nach = 50                    # viele Systeme je Takt: einzelne Ausfälle sollen die Quelle nicht anhalten
+
+[quellen.dwd_warnungen]                     # DWD-Unwetterwarnungen (CAP, je Stand eine Datei)
+aktiv = true
+art = "vorlage"
+kompression = "keine"
+intervall = "5m"
+index_url = "https://opendata.dwd.de/weather/alerts/cap/COMMUNEUNION_DWD_STAT/"
+index_muster = 'href="(Z_CAP_C_EDZW_[0-9]+_PVW_STATUS_PREMIUMDWD_COMMUNEUNION_DE\.zip)"'
+nur_neue = true
+index_abstand = "5m"                        # neue Dateien erscheinen alle paar Minuten
+urls = ["https://opendata.dwd.de/weather/alerts/cap/COMMUNEUNION_DWD_STAT/{schluessel}"]
+
+[quellen.nina]                              # Warn-App NINA (bund.dev): Warnungen von Bevölkerungsschutz, DWD, Hochwasser, Polizei
+aktiv = true
+intervall = "5m"
+urls = [
+  "https://warnung.bund.de/api31/mowas/mapData.json",
+  "https://warnung.bund.de/api31/dwd/mapData.json",
+  "https://warnung.bund.de/api31/lhp/mapData.json",
+  "https://warnung.bund.de/api31/police/mapData.json",
+]
+
+[quellen.stada]                             # Bahnhofsstammdaten
+aktiv = false
+zugang = "db"
+intervall = "24h"
+urls = ["https://apis.deutschebahn.com/db-api-marketplace/apis/station-data/v2/stations"]
+
+[quellen.ris_stations]                      # RIS::Stations: alle Stationen in einem Abruf (Testzugang 10.000 Abrufe/Monat)
+aktiv = false
+zugang = "db"
+intervall = "24h"
+urls = ["https://apis.deutschebahn.com/db-api-marketplace/apis/ris-stations/v1/stations?limit=10000"]
+
+[quellen.ris_stationsdetails]               # RIS::Stations: Bahnsteige und Umsteigezeiten je Bahnhof, rotierend im Kontingent
+aktiv = false
+art = "vorlage"
+zugang = "db"
+intervall = "5m"
+rotieren = true                             # je Takt pro_takt URLs, zuerst die mit dem ältesten Versuch; setzt nach Neustart fort
+pro_takt = 1
+budget_pro_tag = 300
+index_url = "https://apis.deutschebahn.com/db-api-marketplace/apis/station-data/v2/stations?limit=10000"
+index_muster = '"number":([0-9]{7}),"geographicCoordinates"'
+index_abstand = "24h"
+urls = [
+  "https://apis.deutschebahn.com/db-api-marketplace/apis/ris-stations/v1/platforms/{schluessel}",
+  "https://apis.deutschebahn.com/db-api-marketplace/apis/ris-stations/v1/connecting-times/{schluessel}",
+]
+
+[quellen.fasta]                             # Aufzüge und Rolltreppen
+aktiv = false
+zugang = "db"
+intervall = "5m"
+urls = ["https://apis.deutschebahn.com/db-api-marketplace/apis/fasta/v2/facilities"]
+
+[quellen.openstation_netex]                 # OpenStation (DB InfraGO): Bahnhofsinfrastruktur als NeTEx, ohne Zugangsdaten
+aktiv = true
+zerlegung = "xml:StopPlace"                 # ein Teil je Bahnhof; unveränderte Bahnhöfe kosten nur einen Verweis
+intervall = "24h"
+urls = ["https://bahnhof.de/daten/netex"]
+
+[quellen.openstation_siri]                  # OpenStation: Echtzeitstatus der Anlagen (Aufzüge u. a.) als SIRI-Lite
+aktiv = true
+zerlegung = "xml:FacilityCondition"         # ein Teil je Anlage
+intervall = "1m"
+urls = ["https://bahnhof.de/daten/siri-lite/fm.xml"]

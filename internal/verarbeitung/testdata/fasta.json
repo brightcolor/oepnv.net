@@ -1,0 +1,11 @@
+[ {
+  "equipmentnumber" : 10354589,
+  "type" : "ELEVATOR",
+  "description" : "zu Gleis 2/3",
+  "geocoordX" : 7.110397291,
+  "geocoordY" : 49.27456564,
+  "state" : "INACTIVE",
+  "stateExplanation" : "under construction",
+  "stationnumber" : 5942,
+  "operatorname" : "DB InfraGO"
+} ]

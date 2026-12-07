@@ -1,0 +1,44 @@
+// Package quellen liefert je Takt die Abrufe einer Quelle.
+package quellen
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/brightcolor/oepnv.net/internal/abruf"
+	"github.com/brightcolor/oepnv.net/internal/einstellungen"
+)
+
+// Quelle liefert die Abrufe für einen Takt.
+type Quelle interface {
+	Anfragen(ctx context.Context, jetzt time.Time) ([]abruf.Anfrage, error)
+}
+
+// Holer ruft eine Anfrage ab. *abruf.Client erfüllt die Schnittstelle.
+type Holer interface {
+	Hole(ctx context.Context, a abruf.Anfrage) (abruf.Ergebnis, error)
+}
+
+// Baue erzeugt die Quelle passend zu e.Art.
+func Baue(name string, e einstellungen.Quelle, h Holer) (Quelle, error) {
+	switch e.Art {
+	case "einfach":
+		return NeuEinfach(e), nil
+	case "iris":
+		return NeuIRIS(e, h), nil
+	case "gbfs":
+		q, err := NeuGBFS(e, h)
+		if err != nil {
+			return nil, fmt.Errorf("quellen.%s: %w", name, err)
+		}
+		return q, nil
+	case "vorlage":
+		q, err := NeuVorlage(e, h)
+		if err != nil {
+			return nil, fmt.Errorf("quellen.%s: %w", name, err)
+		}
+		return q, nil
+	}
+	return nil, fmt.Errorf("quellen.%s.art = %q ist unbekannt. Erlaubt: einfach, iris, vorlage, gbfs.", name, e.Art)
+}

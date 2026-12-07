@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PublicationDelivery xmlns="http://www.netex.org.uk/netex"><dataObjects><SiteFrame><stopPlaces>
+<StopPlace version="0" id="dhid:de:02000:10950:EdB">
+  <keyList><KeyValue><Key>EVA</Key><Value>8002549</Value></KeyValue></keyList>
+  <Name lang="de">Hamburg Hbf<Text lang="de">Hamburg Hbf</Text></Name>
+  <StopPlaceType>railStation</StopPlaceType>
+  <quays>
+    <Quay version="0" id="dhid:de:02000:10950:5">
+      <Name lang="de">Bahnsteig Gleis 5/6</Name>
+      <AccessibilityAssessment version="0" id="a1"><MobilityImpairedAccess>false</MobilityImpairedAccess><limitations><AccessibilityLimitation id="l1">
+        <WheelchairAccess>true</WheelchairAccess><StepFreeAccess>true</StepFreeAccess><StairFreeAccess>false</StairFreeAccess>
+        <LevelAccessIntoVehicle>unknown</LevelAccessIntoVehicle><AudibleSignalsAvailable>true</AudibleSignalsAvailable>
+        <VisualSignsAvailable>true</VisualSignsAvailable><TactileGuidanceAvailable>false</TactileGuidanceAvailable>
+      </AccessibilityLimitation></limitations></AccessibilityAssessment>
+      <PublicUse>all</PublicUse><Covered>outdoors</Covered><Lighting>wellLit</Lighting>
+      <equipmentPlaces><EquipmentPlace version="0" id="e1"><placeEquipments><ShelterEquipmentRef ref="s1"/></placeEquipments></EquipmentPlace></equipmentPlaces>
+      <Length>442.00</Length><Width>9.00</Width><QuayType>railIslandPlatform</QuayType><PlatformHeight>0.76</PlatformHeight>
+    </Quay>
+    <Quay version="0" id="dhid:de:02000:10950:5:5"><Name lang="de">5</Name><Length>442.00</Length><PlateCode>5</PlateCode><QuayType>railPlatform</QuayType><PlatformHeight>0.76</PlatformHeight><ParentQuayRef ref="dhid:de:02000:10950:5"/></Quay>
+    <Quay version="0" id="dhid:de:02000:10950:5:6"><Name lang="de">6</Name><PlateCode>6</PlateCode><QuayType>railPlatform</QuayType><ParentQuayRef ref="dhid:de:02000:10950:5"/></Quay>
+    <Quay version="0" id="dhid:de:02000:10950:5:5:A"><Name lang="de">A</Name><QuayType>railPlatformSector</QuayType><ParentQuayRef ref="dhid:de:02000:10950:5:5"/></Quay>
+    <Quay version="0" id="dhid:de:02000:10950:9">
+      <Name lang="de">Bahnsteig Gleis 9</Name><Covered>covered</Covered><QuayType>railPlatform</QuayType><PlatformHeight>55</PlatformHeight>
+    </Quay>
+  </quays>
+</StopPlace>
+</stopPlaces></SiteFrame></dataObjects></PublicationDelivery>

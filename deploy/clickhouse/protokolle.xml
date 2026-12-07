@@ -1,0 +1,40 @@
+<!-- Systemprotokolle von ClickHouse begrenzen. Am 07.10.2026 belegten sie 2,7 GB nach zwei Tagen, mehr als
+     die eigenen Daten (2,5 GB): text_log 1,3 GB (Log-Stufe trace), query_log 0,8 GB, trace_log 0,5 GB.
+     Log-Stufe warning für Container-Log und text_log; Aufbewahrung je Tabelle per TTL.
+     14.10.2026: query_log 7 statt 14 Tage (3,0 GB nach 8 Tagen), Messwerte alle 10 statt jede Sekunde (metric_log,
+     asynchronous_metric_log: 136 Mio. Zeilen in 7 Tagen); der Text der Abfragen und die Profiler stehen in profil.xml. -->
+<clickhouse>
+    <logger>
+        <level>warning</level>
+    </logger>
+    <text_log>
+        <level>warning</level>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </text_log>
+    <query_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </query_log>
+    <trace_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </trace_log>
+    <processors_profile_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </processors_profile_log>
+    <metric_log>
+        <collect_interval_milliseconds>10000</collect_interval_milliseconds>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </metric_log>
+    <asynchronous_metrics_update_period_s>10</asynchronous_metrics_update_period_s>
+    <asynchronous_metric_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </asynchronous_metric_log>
+    <query_metric_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </query_metric_log>
+    <part_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </part_log>
+    <error_log>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+    </error_log>
+</clickhouse>

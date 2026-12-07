@@ -1,0 +1,164 @@
+package rekonstruktion
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/brightcolor/oepnv.net/internal/gattung"
+)
+
+type statistikQuelle struct {
+	*testQuelle
+	abrufe int
+	tage   int
+}
+
+func (q *statistikQuelle) Statistik(_ context.Context, tage int, toleranz time.Duration, _ []string, _ gattung.Regeln) (*Startzahlen, error) {
+	q.abrufe++
+	q.tage = tage
+	return &Startzahlen{
+		Tabellen: []TabellenZahl{{Name: "echtzeit_aenderung", Zeilen: 1000, Bytes: 2000}, {Name: "ankunft", Zeilen: 10, Bytes: 20}},
+		Tage:     []Tageszahl{{Tag: "2026-10-06", Halte: 100, MitEchtzeit: 80, Puenktlich: 90, MittelMin: 1.5, Ausfaelle: 2}},
+		Autobahn: map[string]uint64{"roadworks": 3, "closure": 1},
+	}, nil
+}
+
+func TestStartzahlen(t *testing.T) {
+	a := testAuskunft(t)
+	sq := &statistikQuelle{testQuelle: a.q.(*testQuelle)}
+	a.q = sq
+	a.e.StartseiteTage = 3 // anderer Wert als die Vorgabe
+	z, err := a.Startzahlen(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if z.ZeilenGesamt != 1010 || z.BytesGesamt != 2020 || z.Fahrplan.Fahrten == 0 || sq.tage != 3 {
+		t.Fatalf("Summen und Fahrplan: %+v", z)
+	}
+	a.Startzahlen(context.Background())
+	if sq.abrufe != 1 {
+		t.Fatalf("innerhalb auskunft.startseite_takt aus dem Zwischenspeicher: %d Abrufe", sq.abrufe)
+	}
+	srv := httptest.NewServer(a.OeffentlicherHandler())
+	defer srv.Close()
+	r, _ := srv.Client().Get(srv.URL + "/start/zahlen")
+	var j map[string]any
+	json.NewDecoder(r.Body).Decode(&j)
+	r.Body.Close()
+	if r.StatusCode != 200 || j["zeilen_gesamt"].(float64) != 1010 {
+		t.Fatalf("/start/zahlen: %d %v", r.StatusCode, j)
+	}
+	r, _ = srv.Client().Get(srv.URL + "/")
+	var b strings.Builder
+	buf := make([]byte, 4096)
+	for {
+		n, err := r.Body.Read(buf)
+		b.Write(buf[:n])
+		if err != nil {
+			break
+		}
+	}
+	r.Body.Close()
+	if r.StatusCode != 200 || !strings.Contains(b.String(), "/gestalt/ueberblick.js") { // die Anwendung beginnt mit dem Überblick (seit 08.10.2026)
+		t.Fatalf("Startseite: %d", r.StatusCode)
+	}
+}
+
+func TestStartzahlenOhneStatistik(t *testing.T) {
+	a := testAuskunft(t)
+	z, err := a.Startzahlen(context.Background())
+	if err != nil || len(z.Hinweise) == 0 {
+		t.Fatalf("ohne Statistikquelle Hinweis statt Fehler: %v %+v", err, z)
+	}
+	if len(z.GattungOrdnung) < 3 || z.GattungOrdnung[0] != "ICE" || z.BereichOrdnung[0] != "Fernverkehr" {
+		t.Fatalf("Reihenfolge der Gattungen aus den Einstellungen: %v %v", z.GattungOrdnung, z.BereichOrdnung)
+	}
+}
+
+type wachsendeQuelle struct {
+	*testQuelle
+	n uint64
+}
+
+func (q *wachsendeQuelle) Statistik(context.Context, int, time.Duration, []string, gattung.Regeln) (*Startzahlen, error) {
+	q.n++
+	return &Startzahlen{Tabellen: []TabellenZahl{{Name: "echtzeit_aenderung", Zeilen: q.n * 6000, Bytes: q.n * 60000}},
+		Echtzeit: []QuellenZahl{{Quelle: "gtfsde_rt", Aenderungen: q.n * 1200}}, Autobahn: map[string]uint64{}}, nil
+}
+
+func TestStartzahlenRaten(t *testing.T) {
+	a := testAuskunft(t)
+	a.q = &wachsendeQuelle{testQuelle: a.q.(*testQuelle)}
+	t0 := a.jetzt()
+	z1, _ := a.berechneStart(context.Background())
+	if z1.ZeilenJeSekunde != 0 {
+		t.Fatal("erste Messung ohne Rate")
+	}
+	a.jetzt = func() time.Time { return t0.Add(time.Minute) }
+	z2, _ := a.berechneStart(context.Background())
+	if z2.ZeilenJeSekunde != 100 || z2.BytesJeSekunde != 1000 || z2.Echtzeit[0].AenderungenJeSekunde != 20 {
+		t.Fatalf("Raten aus zwei Messungen: %v %v %+v", z2.ZeilenJeSekunde, z2.BytesJeSekunde, z2.Echtzeit)
+	}
+}
+
+// mit Tageszahlquelle: Tage vor gestern einmal am Tag gezählt, sonst nur heute und gestern
+type tageszahlQuelle struct {
+	statistikQuelle
+	alteAbrufe int
+	von, bis   int
+}
+
+func (q *tageszahlQuelle) Tageszahlen(_ context.Context, von, bis int, _ time.Duration, _ gattung.Regeln) ([]Tageszahl, []Gattungszahl, error) {
+	q.alteAbrufe++
+	q.von, q.bis = von, bis
+	return []Tageszahl{{Tag: "2026-10-04", Halte: 50}}, []Gattungszahl{{Tag: "2026-10-04", Bereich: "Fernverkehr", Halte: 5}}, nil
+}
+
+func TestStartzahlenAlteTageEinmalAmTag(t *testing.T) {
+	a := testAuskunft(t)
+	sq := &tageszahlQuelle{statistikQuelle: statistikQuelle{testQuelle: a.q.(*testQuelle)}}
+	a.q = sq
+	a.e.StartseiteTage = 5 // anderer Wert als die Vorgabe
+	jetzt := a.jetzt()
+	for i, f := range []struct {
+		vor    time.Duration
+		alte   int
+		frisch int
+	}{{0, 1, 1}, {time.Minute, 1, 1}, {24 * time.Hour, 2, 1}} {
+		a.jetzt = func() time.Time { return jetzt.Add(f.vor) }
+		z, err := a.berechneStart(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sq.alteAbrufe != f.alte || sq.tage != f.frisch || sq.von != 5 || sq.bis != 2 {
+			t.Fatalf("Lauf %d: %d Abrufe der alten Tage (von %d bis %d), Statistik über %d Tage", i, sq.alteAbrufe, sq.von, sq.bis, sq.tage)
+		}
+		if len(z.Tage) != 2 || z.Tage[0].Tag != "2026-10-06" || z.Tage[1].Tag != "2026-10-04" || len(z.Gattungen) != 1 {
+			t.Fatalf("Lauf %d: Tage %+v, Gattungen %+v", i, z.Tage, z.Gattungen)
+		}
+	}
+}
+
+// Ein Wert, den JSON nicht kennt (NaN), erreicht die Seite als lesbarer Fehler und nicht als leere Antwort.
+func TestSchreibeKompaktMeldetUnlesbareWerte(t *testing.T) {
+	for _, gzip := range []string{"", "gzip"} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/start/zahlen", nil)
+		r.Header.Set("Accept-Encoding", gzip)
+		schreibeKompakt(w, r, http.StatusOK, map[string]float64{"mittel": math.NaN()})
+		if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "ließ sich nicht zusammenstellen") || w.Header().Get("Content-Encoding") != "" {
+			t.Fatalf("Kodierung %q: %d %q", gzip, w.Code, w.Body.String())
+		}
+	}
+	w := httptest.NewRecorder()
+	schreibeKompakt(w, httptest.NewRequest("GET", "/x", nil), http.StatusOK, map[string]float64{"mittel": 1.5})
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"mittel":1.5}` {
+		t.Fatalf("gültiger Wert: %d %q", w.Code, w.Body.String())
+	}
+}

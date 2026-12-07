@@ -1,0 +1,864 @@
+## Betrieb
+
+Die Angaben beschreiben den Betrieb von oepnv.net. Eine eigene Instanz braucht einen eigenen
+Server, eigene Zugangsdaten zu den Datenquellen und eigene Pfade.
+
+| Merkmal | Wert |
+|---|---|
+| Server | Linux-Server mit Docker und Docker Compose |
+| Ressourcen | Beispiel oepnv.net: 8 Kerne, 32 GB RAM; Grenzen in `.env`: Sammler 2 Kerne/6 GB, ClickHouse 2/8 GB, Verarbeiter 3/4 GB (`GOMEMLIMIT` 3500MiB), Auskunft 16 GB (`GOMEMLIMIT` 14GiB) |
+| Code und Konfiguration | `/opt/fahrtenschreiber/repo` (per `git archive`), `.env` und `fahrtenschreiber.toml` in `deploy/` |
+| Daten | eigene Platte `/daten` (XFS): Rohdaten `/daten/fahrtenschreiber/daten`, ClickHouse `/daten/fahrtenschreiber/clickhouse` |
+| Platte vergrößern | Platte im Hypervisor vergrößern, in der VM `sudo xfs_growfs /daten`, im laufenden Betrieb |
+| Zugangsdaten | nur in `deploy/.env` (Rechte 600) und im Passwortmanager des Betreibers, nie im Git |
+| Aktualisieren | `git archive main \| ssh fahrtenschreiber 'sudo tar -x -C /opt/fahrtenschreiber/repo'`, dann in `deploy/` `sudo docker compose build sammler && sudo docker compose up -d` |
+
+## Einrichtung auf einem neuen Server
+
+1. Repo klonen nach `/srv/fahrtenschreiber/repo`.
+2. Datenverzeichnis anlegen und dem Container-Benutzer geben:
+   ```bash
+   mkdir -p /srv/fahrtenschreiber/daten && chown 65532:65532 /srv/fahrtenschreiber/daten
+   ```
+3. `deploy/.env.beispiel` nach `deploy/.env` kopieren und ausfüllen.
+4. `deploy/fahrtenschreiber.beispiel.toml` nach `deploy/fahrtenschreiber.toml` kopieren und Quellen einschalten, für die ein Zugang besteht.
+5. Prüfen und starten:
+   ```bash
+   cd /srv/fahrtenschreiber/repo/deploy
+   docker compose run --rm sammler einstellungen
+   docker compose up -d --build
+   curl -s 127.0.0.1:8080/health
+   ```
+
+## Befehle
+
+| Zweck | Befehl |
+|---|---|
+| Wirksame Einstellungen | `docker compose run --rm sammler einstellungen` |
+| Versionsnummer | `docker compose run --rm sammler version`; jeder Dienst schreibt sie beim Start ins Log (`Fahrtenschreiber startet`) |
+| Ströme eines Tages | `docker compose run --rm sammler rohauszug -quelle gtfsde_rt -tag 2026-10-06` |
+| Antwort wiederherstellen | `docker compose run --rm sammler rohauszug -quelle gtfsde_rt -tag 2026-10-06 -strom https://realtime.gtfs.de/realtime-free.pb -bis 2026-10-06T08:00:00Z > feed.pb` |
+| Speicherbericht | `docker compose run --rm sammler rohbericht -von 2026-10-06 -bis 2026-10-12` |
+| Tag von Hand nachverdichten | `docker compose run --rm sammler nachverdichten -quelle gtfsde_rt -tag 2026-10-06` |
+| ZIP-Antworten eines Tages inhaltsgleich ablegen | `docker compose run --rm --no-deps sammler inhalt-ablegen -konfig /konfig/fahrtenschreiber.toml -quelle regional_gtfs -tag 2026-10-06` (sonst nachts automatisch) |
+| Wörterbuch trainieren | `docker compose run --rm sammler woerterbuch -quelle iris -tag 2026-10-06`, danach `docker compose restart sammler` |
+| Statusseite | SSH-Tunnel `ssh -L 8080:127.0.0.1:8080 <server>`, dann http://127.0.0.1:8080 |
+
+## Messlauf
+
+1. Sammler mit allen verfügbaren Quellen starten.
+2. Nach dem ersten vollen UTC-Tag je Quelle ein Wörterbuch trainieren und den Sammler neu starten.
+3. Am Ende `rohbericht` über den ganzen Zeitraum ausführen.
+4. Bericht, Kontingentverbrauch (Statusseite, `/metrics`) und Lücken in einem Messprotokoll festhalten, Servergröße und Intervalle daraus ableiten, in `docs/entscheidungen.md` eintragen.
+
+## Speicher und CPU
+
+- Zustandsdatei des Sammlers (`rohspeicher.zustand_pfad/abruf.json`, Gedächtnis der Abrufe über Neustarts): IRIS legt je Bahnhof
+  und Stunde einen Eintrag an (`plan/<eva>/<JJMMTT>/<HH>`). Bis zum 14.10.2026 fielen Einträge nie heraus: 3,2 Mio. Einträge,
+  648 MB, jede Minute vollständig neu geschrieben (rund 11 MB/s, etwa 900 GB am Tag, dazu die CPU für das Kodieren).
+  Seitdem entfernt der Sammler Einträge ohne Abruf seit `rohspeicher.zustand_behalten` (Vorgabe 48 h) beim Laden, bei jedem
+  Sichern und beim Beenden, und schreibt die Datei ohne Einrückung (154 MB statt 648 MB) und alle 5 statt jede Minute
+  (`rohspeicher.zustand_sichern`; rund 0,5 MB/s statt 11 MB/s). Ein später doch wieder abgerufener Strom beginnt wie ein neuer;
+  ein Absturz verliert höchstens fünf Minuten Gedächtnis und legt dann einzelne Antworten doppelt ab.
+- Ausrollen und Wächter (seit 18.10.2026): Alle Dienste lesen dieselbe `deploy/fahrtenschreiber.toml`, jeder mit dem Image vom Tag seiner letzten Erstellung. Ein neuer Schlüssel bricht Dienste mit altem Image beim nächsten Neustart ab („… ist eine unbekannte Einstellung“) und Docker startet sie im Minutentakt neu. So stand der Verarbeiter vom 17.10.2026 12:36 UTC (Beenden durch den Kernel wegen Speichermangels) bis zum 18.10.2026 20:26 UTC still, weil am 15.10. nur die Auskunft neu erstellt worden war (Schlüssel `auskunft.sperr_*`).
+  - **Ausrollen:** Dateien nach `/opt/fahrtenschreiber/repo` kopieren (`tar … | ssh fahrtenschreiber 'sudo tar -x -C /opt/fahrtenschreiber/repo --no-same-owner'`), dann im Ordner `deploy` `sudo bash ausrollen.sh`. Das Skript baut das Image, erstellt ALLE Dienste neu, die vom Stand der Dateien abweichen, prüft, dass jeder Container dasselbe Image nutzt und jede Statusseite gesund antwortet, kürzt den Build-Cache (`AUSROLLEN_CACHE`, Vorgabe 3 GB) und aktualisiert den Wächter. Es endet mit Fehler, wenn eine Prüfung scheitert.
+  - **Wächter:** systemd-Timer `fahrtenschreiber-wachter` (alle 5 Minuten, `deploy/wachter.sh`; eingerichtet mit `installiere-wachter.sh`, das `ausrollen.sh` selbst aufruft). Je Lauf: (1) `docker compose up -d` gleicht jeden Dienst mit abweichendem Image oder abweichenden Dateien (compose.yml, `.env`) an, ein Dienst mit altem Image heilt sich so von selbst; (2) Meldung bei Neustartschleifen (mindestens `WACHTER_NEUSTARTS` Neustarts seit dem letzten Lauf), beim Beenden durch den Kernel (Speichermangel, gefunden im Kernel-Log) und bei Diensten, die nicht laufen oder fehlen; (3) Meldung, sobald ein Dienst `WACHTER_SPEICHER_PROZENT` (85) seiner Speichergrenze belegt, vor dem Beenden; (4) Meldung, wenn eine Statusseite (Sammler, Verarbeiter, Auskunft) zwei Läufe in Folge nicht gesund antwortet; Zustände melden auch ihr Ende („Behoben“). Meldungen gehen über den Befehl `fahrtenschreiber melde` an `benachrichtigung.ziele` (Mail), derselbe Befund höchstens alle sechs Stunden. Jede Meldung nennt Ursache und nächsten Schritt.
+  - **Einstellungen:** `/etc/default/fahrtenschreiber-wachter` (Vorlage `deploy/wachter.beispiel`, alle Werte dort beschrieben). Wartung: `sudo touch /etc/fahrtenschreiber/wachter.aus` hält den Wächter an, Löschen der Datei setzt ihn fort. Beachten: Der Wächter startet Dienste, die jemand von Hand angehalten hat, und erstellt nach jeder Änderung an `.env` oder `compose.yml` die betroffenen Dienste neu (so geschah es bei den ersten Läufen). Probelauf ohne Meldungen: `sudo env WACHTER_TROCKEN=1 bash wachter.sh`; Verlauf: `sudo journalctl -u fahrtenschreiber-wachter`.
+  - **Grenzen:** Ein echter Speichermangel lässt sich nicht von selbst beheben; Docker startet den Dienst neu und der Wächter meldet es mit dem Hinweis, `FS_<DIENST>_SPEICHER` in `deploy/.env` anzuheben (`GOMEMLIMIT` auf rund 80 Prozent der Grenze). In `compose.yml` liegt `GOMEMLIMIT` jedes Dienstes bei rund 80 Prozent von `mem_limit`.
+- Speicher des Verarbeiters: bis 18.10.2026 `FS_VERARBEITER_SPEICHER=4g` mit `FS_VERARBEITER_GOMEMLIMIT=3500MiB` in `deploy/.env`; beim Verarbeiten erreichte er 4,2 GB und wurde beendet. Seit 18.10.2026 6 GB und 4800 MiB, Auskunft 16 GB und 12800 MiB (Sicherungen `.env.vor-verarbeiter-speicher-20261018`, `.env.vor-gomemlimit-20261018`). Hinweis im Log: Beenden durch den Kernel zeigt `journalctl -k | grep -i oom`.
+- Belegung am 14.10.2026 (Platte `/` 32 GB, Platte `/daten` 500 GB):
+  - `/`: Docker-Build-Cache. Jedes Ausrollen mit `docker compose build` legt rund 0,9 GB ab; nach 20 Läufen
+    belegte er 18,5 GB (Platte zu 69 % voll). Nach dem Ausrollen `docker builder prune -f --keep-storage 3GB` aufrufen;
+    das Image und die laufenden Container bleiben, der nächste Bau lädt nur Teile neu.
+  - `/daten`: Rohdaten 22 GB (rund 2,2 GB je Tag mit der Quelle gtfsde_rt, seit ihrer Abschaltung am 07.10.2026 etwa 1,7 GB),
+    ClickHouse 5,0 GB nach dem Aufräumen (vorher 9,3 GB), Arbeitsdateien in `/daten/fahrtenschreiber/analyse` 0,9 GB.
+  - ClickHouse-Systemprotokolle: Der Text der Abfragen im `query_log` belegte 2,7 GB (Abfragen von 16 KB, zehntausendfach am Tag).
+    `deploy/clickhouse/profil.xml` kürzt ihn auf 2.000 Zeichen und schaltet `processors_profile_log` und die Profiler
+    (`trace_log`) ab; `protokolle.xml` hält `query_log` und `part_log` 7 Tage und misst `metric_log` nur alle 10 Sekunden.
+    Ändert sich die Konfiguration eines Systemprotokolls, benennt ClickHouse die alte Tabelle in `…_0` um und legt eine
+    neue an; die alte danach mit `DROP TABLE system.<name>_0 SYNC` entfernen.
+- Der Sammler packt live mit `rohspeicher.zstd_stufe` (Vorgabe 3) und verdichtet
+  jede Nacht um `rohspeicher.nachverdichten_uhrzeit` (UTC) alle Segmente der
+  Vortage auf `rohspeicher.nachverdichten_stufe` (Vorgabe 19). Das neue Segment
+  wird Datensatz für Datensatz gegen das alte geprüft, erst dann ersetzt es das
+  alte. Je Datensatz bleibt die kleinere Fassung.
+- Zip-Quellen (`kompression = "keine"`) werden live unverändert abgelegt. Mit
+  `inhalt_abgleich = true` (Vorgabe für alle Zip-Quellen) legt der Sammler beim
+  nächtlichen Lauf jedes Segment ab `rohspeicher.inhalt_nach_tagen` (2) Tagen
+  inhaltsgleich ab: jede Datei im ZIP Zeile für Zeile gegen die nächste Fassung
+  des Stroms (gleiche Zeilen als Verweis, Rest mit zstd), Wiederholungen eines
+  Tages als Verweis. Segmentkopf danach `FSRI0001`; Log „Segment inhaltsgleich
+  abgelegt und geprüft“. Gemessen VRR: 448 MB → 105 MB je Fassung.
+- Vor dem Ersetzen wird jede Datei des wiederhergestellten ZIP per SHA-256 gegen
+  das Original geprüft; bei einem Fehler bleibt das Segment unverändert (Log
+  „Inhaltsgleiche Ablage fehlgeschlagen“). Zwischendateien liegen unter
+  `rohspeicher.inhalt_arbeit_pfad` und werden danach gelöscht.
+- Lesen (Verarbeiter, `rohauszug`) baut wieder ein ZIP: jede Datei gleich, Namen,
+  Reihenfolge, Zeitstempel, Kommentare wie im Original; die gepackten Bytes
+  weichen ab (SHA-256 des Original-ZIP steht im Datensatz). Verweise zeigen auf
+  spätere Tage; jeder `rohspeicher.inhalt_vollstand_tage`-te Tag (7) steht
+  vollständig. Ein Tag braucht deshalb zum Lesen die Segmente bis zum nächsten
+  vollständigen Tag. Diese Segmente nie einzeln löschen.
+- Echtzeit-Quellen mit großen Antworten (`antwort_abgleich = true`, Vorgabe für `delfi_original_rt`, `vbb_rt`,
+  `vbn_rt`) legt der nächtliche Lauf statt des Nachverdichtens im Antwort-Abgleich ab: jede Antwort als
+  zstd-Unterschied zur vorigen Antwort desselben Stroms (`--patch-from`, Programm `rohspeicher.antwort_programm`,
+  im Image `/zstd`, Stufe `rohspeicher.antwort_stufe`). Segmentkopf danach `FSRA0001`; Log „Segment im
+  Antwort-Abgleich abgelegt und geprüft“. Gemessen 09.10.2026 an 40 DELFI-Antworten: 45,0 MB → 8,8 MB (Stufe 12).
+  Jede Antwort wird vor dem Ersetzen gegen das Original geprüft; ältere, schon nachverdichtete Segmente wandelt
+  der Lauf mit um. Von Hand: `docker compose run --rm sammler antwort-ablegen -quelle delfi_original_rt -tag 2026-10-08`.
+- Lesen braucht das Programm nicht, aber den Inhalt der vorigen Antwort: Segmente im Antwort-Abgleich werden wie
+  alle Segmente von Anfang an gelesen; je Strom hält der Leser eine Antwort (DELFI rund 50 MB). Zwischendateien
+  liegen unter `rohspeicher.antwort_arbeit_pfad` (`/arbeit`, tmpfs, Größe `FS_ANTWORT_ARBEIT`).
+- Speicher beim Umwandeln: größte Fassung zweimal plus 12 Byte je Zeile der
+  größten Datei (VRR shapes.txt: 25 Mio. Zeilen, rund 300 MB). `FS_SPEICHER`
+  dafür mindestens 4g.
+- `FS_SPEICHER` begrenzt den Container, `GOMEMLIMIT` lässt Go vorher aufräumen.
+  Spitzenbedarf ist etwa die größte Antwort einer Quelle plus Reserve.
+- Die Zustandsdatei unter `rohspeicher.zustand_pfad` merkt sich ETags und den
+  letzten Erfolg je Strom. Nach einem Neustart wartet jede Quelle bis zum Ende
+  ihres laufenden Intervalls.
+
+## Verarbeitung in ClickHouse
+
+- Dienste in `deploy/compose.yml`: `clickhouse` (Daten unter `FS_CLICKHOUSE_DATEN`,
+  natives Protokoll nur auf `127.0.0.1:19000`) und `verarbeiter` (liest die
+  Rohdaten nur lesend, Status auf `127.0.0.1:8081`).
+- `.env` braucht `CLICKHOUSE_PASSWORT` (zufällig erzeugen:
+  `openssl rand -hex 24`). Der Verarbeiter legt Datenbank, Tabellen und Sichten
+  beim Start selbst an.
+- Der Verarbeiter merkt sich je Quelle Tag und Datensatznummer in
+  `verarbeitung_stand`. Nach einem Neustart setzt er dort fort.
+- Nach einem Neustart wärmt er die Änderungserkennung mit der letzten Antwort
+  jedes Stroms auf. Die gemerkten Antworten sind durch
+  `verarbeiter.aufwaermen_puffer` begrenzt (Vorgabe 128 MiB); darüber spielt er
+  sie sofort ein.
+- Speicher: `FS_VERARBEITER_SPEICHER` (Vorgabe 3g) und `FS_VERARBEITER_GOMEMLIMIT`
+  (Vorgabe 2500MiB) gelten nur für den Verarbeiter. Größter Einzeldatensatz ist
+  die NeTEx-Datei von OpenStation mit entpackt rund 300 MB.
+- Große Datensätze verarbeitet immer nur eine Quelle gleichzeitig: Quellen mit
+  `gross = true` (Vorgabe für die GTFS-Zips und `openstation_netex`) und Quellen,
+  die einmal einen Datensatz ab `verarbeiter.gross_ab` (Vorgabe 100 MiB) geliefert
+  haben.
+- Fehlersuche: `verarbeiter.profil = true` (oder `FS__VERARBEITER__PROFIL=true`
+  in `.env`) schaltet `/debug/pprof/` auf der Statusadresse ein. Profile holen:
+  `curl -s -o heap.pb.gz 127.0.0.1:8081/debug/pprof/heap` und
+  `curl -s -o cpu.pb.gz "127.0.0.1:8081/debug/pprof/profile?seconds=30"`, auswerten
+  mit `go tool pprof -top heap.pb.gz`. `/metrics` enthält die Go-Laufzeitwerte
+  (`go_memstats_heap_inuse_bytes` u. a.).
+- Welche Tabelle eine Quelle füllt, bestimmt `format` in der Konfiguration:
+
+| Format | Tabellen |
+|---|---|
+| `gtfs` | `gtfs_version`, `gtfs_betreiber`, `gtfs_linie`, `gtfs_haltestelle`, `gtfs_fahrt` (mit Verweis `inhalt`), `gtfs_fahrtinhalt` (Halte je Inhalt, über Versionen geteilt), `gtfs_kalender`, `gtfs_kalender_ausnahme` |
+| `gtfs-rt` | `echtzeit_aenderung` (Endstand je Halt: `argMax` nach `abgerufen`), `echtzeit_fahrt`, `meldung` |
+| `iris` | `iris_plan`, `iris_aenderung` (Endstand je Halt: `argMax` nach `abgerufen`), `iris_meldung` |
+| `gbfs` | `gbfs_fahrzeug`, `gbfs_station_status`, `gbfs_station`; übrige Feeds in `dokument` |
+| `autobahn` | `autobahn_ereignis`; Liste der Autobahnen in `dokument` |
+| `dwd-cap` | `dwd_warnung` |
+| `siri-fm` | `anlage_status` |
+| `fasta` | `anlage_status`, `anlage` |
+| `netex` | `netex_bahnhof` |
+
+Gleiche Antworten: Gleicht eine Antwort inhaltlich der zuletzt gespeicherten desselben Stroms
+(Hash in der Zustandsdatei `abruf.json`, auch über Tage und Neustarts), legt der Sammler nur einen
+Datensatz „unverändert“ mit `gleich = inhalt` ab (`rohspeicher.gleiche_inhalte_einmal`). Der Inhalt
+steht im früheren Datensatz; ein Neuaufbau braucht dafür den Tag, an dem er zuletzt neu kam.
+
+Codecs (gemessen 07.10.2026): `echtzeit_aenderung` Delta + LZ4 (11,5 → 6,5 Byte je Zeile, Tagesscan der
+Auskunft 1,4 → 1,2–1,4 s; ZSTD(3) hätte 4,7 Byte erreicht, den Scan aber auf 1,9 s verlangsamt),
+IRIS, GBFS, `gtfs_fahrt`, `gtfs_haltestelle` ZSTD(3) (24–48 % kleiner). Umzug einer bestehenden
+Datenbank: Spalten mit `ALTER TABLE … MODIFY COLUMN … CODEC(…)` ändern, dann `OPTIMIZE TABLE … FINAL`;
+bei Typwechseln (`echtzeit_aenderung`: Zeiten in Sekunden) neue Tabelle anlegen, mit `INSERT … SELECT`
+füllen, Zeilen und Prüfsumme vergleichen, `EXCHANGE TABLES`; Verarbeiter währenddessen gestoppt.
+
+Sollfahrplan ohne doppelte Ablage: Die Halte einer Fahrt stehen einmal je Inhalt in
+`gtfs_fahrtinhalt` (Hash über stop_sequence, stop_id, Ankunft, Abfahrt), sortiert nach dem
+Haltemuster, damit gleiche Linienwege beieinander liegen. `gtfs_fahrt.inhalt` verweist darauf;
+Fahrten mit gleichen Zeiten und neue Versionen mit unveränderten Fahrten teilen sich den Inhalt.
+Umfang 07.10.2026: 111,6 Mio. Zeilen, 281 MiB für 20 Versionen (vorher `gtfs_halt` 190,5 Mio.
+Zeilen, 1.008 MiB). Der Neuaufbau einer GTFS-Quelle löscht Inhalte, auf die keine Fahrt mehr
+verweist.
+| `dokument` | `dokument` |
+
+Tabellen mit der Spalte `vorhanden` sind Änderungsprotokolle: eine Zeile je
+Änderung, `vorhanden = 0`, sobald ein Eintrag aus der Antwort verschwindet. Den
+Stand zu einem Zeitpunkt liefert `argMax(…, abgerufen)` je Schlüssel bis zu
+diesem Zeitpunkt, etwa:
+
+```sql
+SELECT system, fahrzeug_id, argMax(lat, abgerufen) AS lat, argMax(lon, abgerufen) AS lon
+FROM gbfs_fahrzeug
+WHERE abgerufen <= '2026-10-06 08:00:00'
+GROUP BY system, fahrzeug_id
+HAVING argMax(vorhanden, abgerufen) = 1
+```
+
+| Zweck | Befehl |
+|---|---|
+| Starten | `docker compose up -d clickhouse verarbeiter` |
+| Fortschritt | `curl -s 127.0.0.1:8081/health` |
+| Messbericht | `docker compose run --rm --no-deps verarbeiter messbericht -konfig /konfig/fahrtenschreiber.toml -von 2026-10-06 -bis 2026-10-12` |
+| Neuaufbau einer Quelle | `docker compose stop verarbeiter`, dann `docker compose run --rm --no-deps verarbeiter neuaufbau -konfig /konfig/fahrtenschreiber.toml -quelle iris -von 2026-10-06 -bis 2026-10-06`, dann `docker compose start verarbeiter` |
+| SQL-Konsole | `docker compose exec clickhouse clickhouse-client -u fahrtenschreiber --password "$CLICKHOUSE_PASSWORT" -d fahrtenschreiber` |
+
+## Auskunft (Rekonstruktion von Reisen)
+
+Der Dienst `auskunft` hält den DELFI-Fahrplan und die Echtzeit der zuletzt
+gefragten Betriebstage im Speicher und beantwortet, wann man von A nach B
+angekommen wäre: laut Soll, als realistischer Reisender mit dem damaligen Wissen
+und rückblickend bestmöglich.
+
+| Zweck | Befehl |
+|---|---|
+| Starten | `docker compose up -d auskunft` (lädt den Fahrplan beim Start, rund 2,5 GB) |
+| Zustand | `curl -s 127.0.0.1:8082/health` (Fahrplanversion, Tage im Speicher) |
+| Reise als Text | `docker compose exec -T auskunft /fahrtenschreiber reise -konfig /konfig/fahrtenschreiber.toml -von "Kassel Hbf" -nach "Göttingen" -ab "2026-10-06 08:00"` |
+| Reise als JSON | `curl -s "127.0.0.1:8082/reise?von=Kassel%20Hbf&nach=G%C3%B6ttingen&ab=2026-10-06%2008:00"` |
+
+- Orte: Haltestellenname (zuerst unter den eigenen Halten gesucht, „Hbf“ wird
+  ausgeschrieben), Adresse mit Hausnummer oder Postleitzahl (Photon),
+  Koordinate `lat,lon` oder `halt:<stop_id>`.
+- Zeit: `JJJJ-MM-TT HH:MM` in Ortszeit oder RFC 3339.
+- Die erste Anfrage zu einem Tag lädt dessen Echtzeit (06.10.2026: 35 Mio.
+  Änderungen in 8 s). `auskunft.tage_im_speicher` begrenzt die Tage im Speicher.
+- Einstellungen im Abschnitt `[auskunft]` (siehe Beispielkonfiguration):
+  Umstiegszeiten, Fußwege, Suchfenster, Neuplanungen, Photon, Störungswörter.
+- Laden eines Tages: Zuordnung fremder Echtzeit auf `auskunft.zuordnung_kerne` Kernen (4), der nächste
+  Stapel kommt schon aus ClickHouse; 07.10.2026: 60 s für den 06.10. (46 Mio. Änderungen), vorher 100 s.
+  Tage laden nacheinander, damit der Speicher nicht kurzzeitig über die Grenze steigt.
+- Das Laden eines Tages läuft unabhängig von der Anfrage, die es auslöst: Beendet der Browser
+  die Anfrage (andere Sicht, Zeitgrenze des Proxys), lädt der Tag fertig und liegt für die nächste
+  Anfrage im Speicher. Weitere Anfragen nach demselben Tag warten auf dieses eine Laden.
+  `auskunft.tag_laden_zeitlimit` (5 min, 10 s bis 2 h) begrenzt das Laden; die Zeit zählt ab
+  Beginn des Ladens. Beendete Anfragen stehen als Info „Kartenanfrage beendet“ im Log.
+- Profiler nur am internen Port: `curl -o cpu.prof "127.0.0.1:8082/debug/pprof/profile?seconds=60"`,
+  auswerten mit `go tool pprof -top cpu.prof`; Speicher unter `/debug/pprof/heap`.
+- Speicher: `FS_AUSKUNFT_SPEICHER` und `FS_AUSKUNFT_GOMEMLIMIT` (oepnv.net: 16g und 14GiB). Mit
+  DELFI-Original als Fahrplan und drei Tagen Echtzeit belegt die Auskunft rund 3,7 GiB (07.10.2026, nach
+  geteilten Fahrtinhalten und `auskunft.speicher_zurueckgeben`; vorher 6,6 GiB).
+- Prüfung der Suche nur am internen Port: `/debug/fahrt?tag=2026-10-06&linie=ICE%2018&halt=Hamburg` zeigt je
+  Halt Soll, Ist und „bedient“, wie die Suche sie sieht; `/debug/zugang?ort=Hamburg%20Hbf` die Halte, mit
+  denen Start oder Ziel beginnen, samt Fußwegen.
+
+### Reisezeiten (Sicht „Reise“, seit 10.10.2026)
+
+- `GET /reise/zeiten?von=&nach=&von_h=&bis_h=&tage=alle|werktag|samstag|sonntag`, mit `fortschritt=1` als
+  NDJSON (Schritte, zuletzt `ergebnis` oder `fehler`). Je Abfahrtszeit im Raster (`auskunft.reise_zeiten_raster_min`)
+  und abgeschlossenem Tag: Plan suchen, ihn mit `Reisender.fahre` in Wirklichkeit fahren, bei einem Riss die
+  nächstbeste Verbindung nach Ist-Zeiten.
+- Jede Rechnung läuft als Auftrag unabhängig von der Verbindung (höchstens `auskunft.reise_zeiten_auftraege`
+  zugleich, längstens `auskunft.reise_zeiten_frist`); gleiche Anfragen teilen sich einen. Mit `fortschritt=1`
+  antwortet die Auskunft in Abschnitten von `auskunft.reise_zeiten_abschnitt` (Vorgabe 2 s) und schließt mit
+  `{"weiter": n, "auftrag": id}`; die Seite fragt mit `ab=n&auftrag=id` weiter. Grund: ein vorgeschalteter Proxy gibt eine
+  Antwort erst am Ende weiter und bricht lange Antworten ab. Eine fertige Rechnung bleibt
+  `auskunft.reise_zeiten_nachlauf` abrufbar.
+- Beim Start lädt die Auskunft nach den Tagen für „jetzt“ die `auskunft.vorladen_tage` (Vorgabe 7) jüngsten
+  abgeschlossenen Tage, solange sie neben ihnen in den Speicher passen (`auskunft.tage_im_speicher`,
+  `auskunft.echtzeit_max_aenderungen`); sonst Log „Vorladen abgeschlossener Tage beendet“. Je Tag 12–75 s, am
+  10.10.2026 waren alle Tage gut drei Minuten nach dem Start geladen (gut 4 GiB). Danach braucht eine neue Strecke
+  von 5 bis 22 Uhr über vier Tage rund 5–10 s.
+- Speicher (seit 11.10.2026): eine Echtzeitangabe belegt 8 Byte (Abrufzeit in Schritten von
+  `auskunft.echtzeit_abruf_raster`, Vorgabe 3 s, Position und Status in einem Feld); Tage vor gestern gibt die
+  Auskunft nach dem Laden frei von allem, was nur zum Nachladen dient (Zuordnung fremder Quellen, IRIS-Index),
+  und legt ihre Änderungen am Stück ab (eine Liste je Tag mit sortiertem Verzeichnis der Fahrten, Quelle als
+  Nummer); Angaben, die für ihren Halt nur den vorigen Wert wiederholen, entfallen dabei, ohne dass sich die Lage
+  zu irgendeinem Zeitpunkt ändert. Log „Echtzeit eines Tages kompakt abgelegt“ (DELFI-Tage: 0,3–0,7 % gestrichen,
+  06.10. mit gtfs.de: 3,4 Mio.). Ein gewöhnlicher Tag braucht so rund 100 MB, 28 Tage für Reise rund 3 GB plus
+  1,1 GB Fahrplan. Auf dem Server: `tage_im_speicher = 31`, `echtzeit_max_aenderungen = 450000000`,
+  `vorladen_tage = 28`. Ist `reise_zeiten_max_tage + 2` größer als `tage_im_speicher`, warnt die Auskunft beim
+  Start („Reise rechnet über mehr Tage, als im Speicher bleiben“): dann lädt jede neue Strecke ältere Tage nach.
+- Tagesdateien (seit 11.10.2026): Jeder abgeschlossene Tag kommt zusätzlich als Datei nach `auskunft.tag_dateien`
+  (compose.yml: `/tage`, auf dem Server `/daten/fahrtenschreiber/daten/tage`, vorher anlegen mit
+  `sudo install -d -o 65532 -g 65532 /daten/fahrtenschreiber/daten/tage`). Nach einem Neustart liest die Auskunft
+  die Tage von dort: 0,75 s je gewöhnlichem Tag statt 13–70 s aus ClickHouse, der 06.10. 2 s statt 76 s. Größe mit
+  `tag_dateien_kompression = "standard"` (zstd): rund 55 MB je Tag, 06.10. 145 MB. Logs: „Tagesdatei
+  geschrieben“, „Echtzeit eines Tages aus der Tagesdatei geladen“, „Tagesdatei passt nicht mehr“ (andere
+  Fahrplanversion, anderes Raster, andere Echtzeitquellen oder höherer `tag_dateien_stand`; der Tag kommt dann aus
+  ClickHouse und die Datei wird neu geschrieben). Fahrten stehen in der Datei mit dem Hash ihrer trip_id, weil
+  ClickHouse den Fahrplan bei jeder Ladung in anderer Reihenfolge liefert. Je Fahrt prüft ein Abdruck der
+  Sollzeiten, ob die Verspätungen noch passen. Fahrten mit geänderten Sollzeiten bleiben ohne Echtzeit, sichtbar im
+  Log als `fahrten_ohne_echtzeit_wegen_geaenderter_sollzeiten`; bei gleicher Fahrplanversion ist der Wert 0 (seit
+  12.10.2026, siehe „Fahrten ohne Sollzeiten“). Sind es mehr als `tag_dateien_max_abweichend` (1000), kommt der
+  Tag aus ClickHouse. Dateien, die `tag_dateien_tage` (35) zurückliegen, löscht die Auskunft.
+  **Nach einer Änderung am Laden der Echtzeit `auskunft.tag_dateien_stand` erhöhen.**
+
+## Zahlen live
+
+- Die Sicht „Zahlen“ aktualisiert sich selbst, solange sie offen und sichtbar ist:
+  - **Livezahlen** alle `editor.ansicht_zahlen_live_ms` (3000; 0 schaltet ab): Datenpunkte, Rate je Sekunde, Größe der
+    Datenbank, Änderungen je Echtzeitquelle und die Tabellen. Quelle ist `GET /start/live`; der Dienst misst höchstens
+    alle `auskunft.live_takt` (2 s, `system.parts` und ein Zähler je Quelle, einige Millisekunden) und rechnet die Rate
+    aus den Messungen der letzten `auskunft.live_fenster` (3 Minuten). Die Quellen liefern in Paketen (DELFI alle 2
+    Minuten), ein langes Fenster glättet. Der Zähler läuft zwischen den Messungen mit der Rate weiter und springt nie zurück.
+  - **Alle Abschnitte** alle `editor.ansicht_zahlen_auffrischen_s` (60; 0 schaltet ab) im Hintergrund, ohne Ladeanzeige und
+    ohne neue Wachstumsanimation; nicht, solange ein Element des Inhalts den Fokus hat. Die Güte der Prognosen bleibt stehen.
+
+## Nutzung der Seite zählen (Besucher, Suchen, Verbindungen)
+
+- `[statistik]` schaltet das Zählen ein (Vorgabe: an) und steuert Muster für Roboter und Mobilgeräte, erlaubte Meldungen,
+  Grenzen und die Auswertung. Die Auswertung steht in „Zahlen“ unter „Wer die Seite nutzt“ (`GET /muster/nutzung`).
+- Datenschutz: Es gibt keine Cookies und keine gespeicherten Adressen. Ein Besucher ist ein Kurzzeichen
+  (HMAC über Adresse und Browserkennung mit einem Zufallswert, der nur im Arbeitsspeicher steht und mit dem Tag
+  wechselt); es verlässt den Arbeitsspeicher nie. In die Tabelle `nutzung` gehen nur Summen je Tag, Art und Name.
+  Roboter und Link-Vorschauen (`statistik.bots`) und Besucher mit „Do Not Track“ oder Global Privacy Control
+  (`statistik.dnt`) zählen nicht. Die Adresse kommt aus der Kopfzeile `statistik.ip_kopf` (der Proxy setzt `X-Real-Ip`).
+  Nach einem Neustart des Dienstes beginnt der Tag mit neuem Zufallswert; wer vorher und nachher kommt, zählt zweimal.
+- Gezählt wird: Besucher und Aufrufe der Startseite, Gerät (Mobil, Computer), Herkunft der Verweisung (nur der
+  Rechnername), gewählte Sichten, Modus (normal, Experte), ausgewählte Suchtreffer (nur der Treffer, nie der getippte Text),
+  gefragte Verbindungen (nur Haltestellen mit Namen; Adressen und Koordinaten zählen ohne Namen), geöffnete Abfahrtstafeln,
+  geteilte und geöffnete Teilen-Links und die Vorschau-Abrufe der Messenger, Einschalten von 3D.
+- Weitere Zahlen: Stunde des Tages (Ortszeit), Wochentag und Sprache des Browsers je Aufruf; gewählter Zeitraum (heute,
+  gestern, anderer Tag, Zeitraum) und Verkehrsmittel der Auswahl; nachgefahrene Abfahrten; Antwortzeiten je Abfrage des
+  öffentlichen Ports in Klassen nach `statistik.dauer_stufen` (Fehler ab Status 500; Dateien, Vorschaubilder, die Reise-
+  Rechnung und unbekannte Adressen nach `statistik.ohne_dauer` ausgenommen); wie oft das Wartefenster erschien und
+  bei welchen Abfragen (`langsam`). Arten in `statistik.verteilungen` zeigt „Zahlen“ vollständig, nicht als Rangliste.
+- Namen erscheinen in den Ranglisten erst, wenn `statistik.min_besucher` verschiedene Besucher sie nutzten (Summe der
+  Besucher je Tag). Die Seite meldet Ereignisse mit `POST /statistik/ereignis` (nur Arten aus `statistik.ereignisse`,
+  höchstens `statistik.je_minute` je Besucher und Minute, höchstens `statistik.schluessel_je_tag` Namen je Art und Tag).
+- Aufbewahrung: `statistik.aufbewahrung_tage`; der Dienst löscht Älteres täglich. Die Datenschutzerklärung der Seite sollte
+  dieses Zählen nennen.
+
+## Aufzüge und Rolltreppen: Verlauf und Seite mit allen Ausfällen
+
+- Die Sicht „Zahlen“ zeigt zu den Aufzügen und Rolltreppen einen Verlauf (gestapelte Fläche, ein Punkt je
+  `editor.anlagen_verlauf_schritt`, höchstens `anlagen_verlauf_punkte`), Kennzahlen (Anteil, neu und behoben in den
+  letzten `anlagen_neu_stunden`, Hälfte der Ausfälle behoben nach …), Gründe und die Stunden, in denen Ausfälle beginnen
+  und enden. Ein Knopf führt zur Seite „Aufzüge und Rolltreppen“ (Sicht `aufzuege`, kein Reiter, Adresse `#{"s":"aufzuege"}`).
+- Die Seite listet die Anlagen, die gerade stehen (filterbar nach Typ, Grund und Text, sortierbar, zuerst
+  `ansicht_anlagen_seite` Zeilen, höchstens `anlagen_liste_max`), die längsten Ausfälle und die Anlagen mit den meisten
+  Ausfällen (`anlagen_top`). Der Bahnhofsname ist ein Link in den Überblick, wenn die Ankünfte der letzten
+  `anlagen_netz_tage` Tage den Bahnhof kennen.
+- „Bahnhöfe mit den meisten Ausfällen“ (Zahlen und Seite) hat zwei Schalter: Typ (alle, Aufzug, Rolltreppe) und Maß.
+  Absolut zählt die Ausfälle. Relativ bezieht sie auf die Zahl der Anlagen und die Zeit: „Zeit außer Betrieb“ ist
+  Ausfallstunden geteilt durch Anlagen mal beobachtete Stunden (seit der ersten Meldung), „Ausfälle je Anlage“ ist
+  Ausfälle geteilt durch Anlagen. Bahnhöfe mit weniger als `editor.anlagen_bahnhof_min` Anlagen des Typs stehen relativ
+  nicht in der Liste. Die Listen (je `zahlen_bahnhoefe` Zeilen) kommen fertig vom Server (`bahnhof_listen`).
+- Daten: `GET /muster/anlagen/uebersicht` (`abfrage/anlagen_zahlen.go`) rechnet aus den Statuswechseln in `anlage_status`
+  (Quelle `anlagen_quellen`, Ausfall nach `anlagen_ausfall`). Ausfälle, die schon in der ersten Meldung standen, haben
+  keinen bekannten Beginn und zählen nicht als „neu“. Der Verlauf beginnt mit dem ersten Ausfall; der Sprung am Anfang
+  ist der Bestand zu Beginn der Aufzeichnung.
+
+## Puls und Gelände im Überblick (Expertenmodus)
+
+- Ab `editor.ansicht_puls_ab_zoom` (10) zeigt die Karte je Bahnhof einen Ring im Takt seiner Ankünfte
+  (`ansicht_puls_zeitraffer`, `ansicht_puls_kuerzester_takt`) und auf den Abschnitten laufende Striche nach der Zahl der
+  Fahrten (`ansicht_puls_takt`). Farbe: mittlere Verspätung bzw. Verspätung bei Ankunft (`ansicht_puls_stufen`).
+  Daten: `GET /karte/lage` für den Ausschnitt, heute live (`ansicht_puls_auffrischen`), sonst derselbe Zeitpunkt am
+  gewählten Tag. Das Laden läuft im Hintergrund ohne Ladefenster.
+- 3D lädt Höhenkacheln (`ansicht_gelaende_kacheln`, Vorgabe Mapzen Terrain Tiles auf AWS Open Data, Terrarium,
+  bis Zoom 12, Überhöhung 1,5). Leere Adresse schaltet das Gelände ab. Die Seite lädt die Kacheln direkt vom
+  Anbieter (CSP `img-src https:` erlaubt das).
+
+## Verkehrsverbünde, Unternehmen und Kreise
+
+- Ein Klick auf Zeit oder Ort im Satz oben rechts öffnet mittig das Fenster „Auswahl ändern“ mit Zeitwahl und Suche.
+  Die Suche beginnt ab `editor.ansicht_suche_min_zeichen` Zeichen (Vorgabe 2), links und im Fenster.
+
+- Die Suche links findet neben Bahnhöfen, Orten, Linien und Zügen auch Verkehrsverbünde, Verkehrsunternehmen und
+  Kreise (`editor.ansicht_suche_dimensionen`, "Dimension|Überschrift|Vorwort"; das Vorwort steht im Satz: „im“,
+  „bei“, „in“).
+- Verbünde sind Gebiete aus Kreisen (`editor.verbuende`, "Kürzel|Name|Kreis;Kreis;…" mit den Kreisnamen der
+  Aufzeichnung, Dimension `verbund`). Ein Kreis gehört zum ersten Verbund, der ihn nennt; Gemeinden, die einzeln zu
+  einem Verbund gehören, fehlen. Vorgabe (12.10.2026, nach den Wikipedia-Artikeln der Verbünde): VBB, saarVV, VRS,
+  VVS, VGN, VBN, VMT, VMS, KVV, HVV (nur im festen Kern) und MVV (mit den Beitritten bis 1.1.2026), seit 14.10.2026 auch RMV, VRR, NVV, AVV Aachen, VVO (ohne den nur teilweise zugehörigen Landkreis Bautzen), MDV (ohne Anhalt-Bitterfeld) und rund 60 weitere Verbünde und Verkehrsgemeinschaften (VRN, VRM, RNN, VRT, Westfalentarif, NAH.SH, GVH, VRB, VSN, VEJ, ZVON, marego, bodo, DING, naldo, RVF, AVV Augsburg, NVM, RVV, VGI und die Verbünde einzelner Landkreise in Baden-Württemberg, Bayern und Niedersachsen). Kreise ohne Verbundtarif für den ganzen Kreis stehen in fünf Sammelgruppen je Land („Übrige Kreise in Mecklenburg-Vorpommern, Sachsen-Anhalt, Thüringen, Bayern, Niedersachsen“), damit jeder Kreis eine Zuordnung hat; Gebiete, die nur Teile eines Kreises umfassen, sind dem ersten nennenden Verbund zugeordnet. Gleiche Kürzel sind erlaubt, solange Kürzel und Name zusammen nur einmal vorkommen. Kreisnamen der Aufzeichnung:
+  `SELECT landkreis FROM ankunft_linie WHERE tag >= today() - 3 GROUP BY landkreis`.
+- Die Fahrplandaten nennen Unternehmen teils nur mit dem Kreis (DELFI: „Nordwestmecklenburg“ für nahbus).
+  `editor.betreiber_namen` ("Name im Fahrplan|Anzeigename") gibt ihnen einen verständlichen Namen in der Dimension
+  `betreiber`; der Linienname behält den Namen aus dem Fahrplan.
+- Ist ein Gebiet gewählt (`editor.ansicht_linien_bei`), zeichnet der Überblick Linien und Halte des Gebiets auf der
+  Karte (`/erkunden/netz`, über die Fahrten der Ankünfte dort; VBB an einem Tag rund 0,9 s, bei 3.000 Halten gekappt).
+- Listen im Überblick (`editor.ansicht_listen`, "Dimension|Mehrzahl|Spaltenkopf|bei;bei"): Vorgabe sind „Alle
+  Verkehrsunternehmen“ ohne gewählten Ort (`deutschland`) und in Verbund, Kreis, Land oder Ort, dazu „Alle Linien“ in
+  jedem Gebiet. Daten aus `POST /erkunden/linien` mit `dimension` (erlaubt: `editor.listen_dimensionen`), höchstens
+  `editor.linien_max` Zeilen, zuerst `ansicht_linien_seite`. Das Fenster „Auswahl ändern“ führt mit „Alle
+  Verkehrsunternehmen“ direkt zur Liste.
+- Kürzel für die Suche (`editor.such_kuerzel`, "Dimension|Kürzel|Wert;Wert"): „BVG“, „MVG“, „KVB“ und weitere finden
+  die Betriebe unter ihren Namen im Fahrplan, schon ab den ersten Buchstaben, und stehen vorn. Die Werte sind die
+  gezeigten Namen (nach `editor.betreiber_namen`). Namen im Fahrplan prüfen:
+  `SELECT toString(betreiber) b, sum(halte) n FROM ankunft_linie WHERE tag = yesterday() GROUP BY b ORDER BY n DESC`.
+
+## Suchmaschinen und Teilen
+
+- Startseite: Titel, Beschreibung, Kanon und Vorschau aus `editor.ansicht_name`, `editor.seo_titel`,
+  `editor.seo_beschreibung` und `editor.seo_adresse` (Platzhalter `%%…%%` in `app.html`, gesetzt beim Start),
+  `editor.quellcode_url` (Link „Quellcode“ in der Kopfzeile, neben dem Hinweis „Betrieben mit oepnv.net“; bei einer veränderten Fassung auf deren Quellcode setzen),
+  dazu Open Graph, Twitter-Karte und strukturierte Daten (schema.org `WebApplication`). Vorschaubild der Startseite:
+  `/vorschau.png` (der Tag, den die Anwendung beim Öffnen zeigt, für ganz Deutschland).
+- `/robots.txt` erlaubt alles und nennt `/sitemap.xml`; die Sitemap nennt die Startseite unter `seo_adresse`.
+- Teilen: Der Knopf oben rechts öffnet einen Dialog mit Vorschaubild und eigenem Text. Der Link
+  `/teilen/{z}` trägt die Ansicht und den Text als base64url-JSON (Feld `n`), höchstens `teilen_max_laenge` Zeichen;
+  den Anker (#…) sieht kein Server. Die Seite dahinter nennt Titel, Beschreibung und `og:image`
+  (`/teilen/{z}/vorschau.png`), steht auf `noindex` und leitet Menschen sofort in die Ansicht. Ein kaputter Link
+  führt auf `/`.
+- Vorschaubilder: 1200 × 630 PNG, gezeichnet in Go (`abfrage/teilbild.go`, Schrift Archivo unter SIL OFL in
+  `abfrage/schrift/`). Im Speicher bis zu `teilen_bilder` Bilder; Zwischenspeichern für Browser und Netzwerke
+  `teilen_cache_frisch` (Zeitraum bis heute) bzw. `teilen_cache_alt`. Der eigene Text wird von Steuerzeichen befreit,
+  auf `teilen_text_max` Zeichen gekürzt und als Zitat gesetzt; Zahlen und Karte kommen immer aus der Aufzeichnung.
+- Prüfen, wie Netzwerke den Link sehen: `curl -s https://oepnv.net/teilen/{z} | grep og:` und das Bild direkt öffnen.
+- Ergebnisse je Strecke und Tag liegen in `reise_zeiten` (rund 8 KB je Strecke und Tag), gefragte Strecken in
+  `reise_anfrage`. Nach einem Neustart kommt eine schon gerechnete Strecke aus der Datenbank (Hamburg → Berlin:
+  181 s gerechnet, danach 0,17 s).
+- **Nach jeder Änderung an Suche, Reisender oder `Zeitleiste.Lage` `auskunft.reise_zeiten_stand` erhöhen**
+  (Vorgabe im Code und in `fahrtenschreiber.toml`): gespeicherte Ergebnisse älterer Stände gelten dann nicht
+  mehr und werden nachts abgeräumt.
+- Nachts zur Stunde `auskunft.reise_zeiten_nacht_stunde` (Vorgabe 5 Uhr Ortszeit) räumt die Auskunft ab
+  (anderer Stand, älter als `auskunft.reise_zeiten_aufbewahrung`, Vorgabe 90 Tage) und ergänzt jede in dieser
+  Zeit gefragte Strecke um die neuen Tage; Log „Reisezeiten nachts ergänzt“.
+
+### Bahntafel (seit 10.10.2026)
+
+- `GET /karte/tafel?bahnhof=<Name der Station>&art=ab|an&zeit=JJJJ-MM-TT HH:MM&wissen=ist|stand&verkehr=zug,sbahn,…`:
+  alle Halte und Steige mit dem Namen der Station, Soll ab `zeit − auskunft.tafel_rueckschau` bis
+  `zeit + auskunft.tafel_fenster`; Züge, deren Ist-Zeit länger als `auskunft.tafel_nachlauf` vor `zeit` liegt,
+  fallen weg; höchstens `auskunft.tafel_zeilen`. Ohne `zeit`: jetzt mit Prognose; vergangene Zeiten zeigen Ist
+  (`wissen=stand`: den Stand zur gewählten Zeit).
+- Gleise aus `iris_plan` und `iris_aenderung` über Zugnummer und Soll-Minute (Ankunft und Abfahrt getrennt);
+  an Halten ohne IRIS bleibt die Spalte leer. Doppelte Züge (gleiche Minute, Linie, Richtung) erscheinen einmal.
+- Die Seite frischt „jetzt“ alle `editor.ansicht_tafel_auffrischen_s` Sekunden auf.
+
+### Weitere Auswertungen (seit 10.10.2026)
+
+| Weg | Was | Einstellungen |
+|---|---|---|
+| `GET /reise/einzeln?von=&nach=&ab=` | eine Abfahrt nachfahren (V2), wie das interne `/reise`; je Fahrt Linie, Zugnummer (`nummer`), Richtung, Betreiber, Ausfall und alle Halte von Einstieg bis Ausstieg (`halte`: `soll_an`, `soll_ab`, `ist_an`, `ist_ab`, `geschaetzt`, `ausgelassen`, `gleis`, `gleis_ist`; Ist ist alles, was je über die Fahrt bekannt wurde; Gleise aus IRIS über Zugnummer und Soll-Minute wie bei der Bahntafel, `gleis_ist` nur bei einem Gleiswechsel) | wie `/reise` |
+| `GET /karte/anschluesse?bahnhof=` | Anschlusssicherheit je Linienpaar (V3) | `auskunft.anschluss_*` |
+| `GET /karte/prognosen` | Güte der Prognosen je Quelle und Gattung (A2) | `auskunft.prognose_*` |
+| `POST /muster/linienverlauf` | Verspätung entlang der Linie (A1) | `editor.linienverlauf_*` |
+| `GET /muster/zusammenhang` | Wetter, Ferien, Feiertage und die Woche (A3, A4) | `editor.zusammenhang_min_halte`, `editor.woche_min_halte` |
+| `GET /muster/zahlen` | enthält jetzt `quellen`: Abdeckung je Quelle (B1) | `editor.zahlen_frueh_min` |
+| `GET /muster/anlagen/meldungen?bahnhof=[&format=atom]` | Wechsel der Aufzüge und Rolltreppen, als JSON oder Atom-Feed (V5) | `editor.anlagen_feed_*` |
+
+| `POST /muster/bahnsteige` | Bahnsteige eines Bahnhofs aus `netex_steig` (Höhe, Länge, Breite, Dach, Barrierefreiheit, Gleise, Abschnitte) | über `evasFuer` wie die Gleiswechsel |
+
+**Bahnsteige (seit 11.10.2026).** Der Verarbeiter schreibt bei jedem geänderten Bahnhof aus OpenStation (NeTEx)
+alle Bahnsteige nach `netex_steig`: je Quay ohne `ParentQuayRef` eine Zeile, Kanten (`railPlatform`) als `gleise`,
+Abschnitte (`railPlatformSector`) als `abschnitte`. Höhe in cm (NeTEx nennt Meter, einige Bahnhöfe Zentimeter).
+Gültig sind die Zeilen der jüngsten Abrufzeit eines Bahnhofs. Spalt zum Zug und Einstiegshöhe der Fahrzeuge
+enthält die Quelle nicht; `LevelAccessIntoVehicle` steht überall auf `unknown` oder `false`. Nach einem Neustart des
+Verarbeiters schreibt der nächste Abruf alle Bahnhöfe neu; sonst `neuaufbau -quelle openstation_netex`.
+
+Meine Strecken (V4) und beobachtete Bahnhöfe (V5) liegen nur im Browser (`localStorage`), der Server kennt sie nicht.
+
+### Warnung bei Ausfall einer Quelle (seit 10.10.2026)
+
+- Die Auskunft sieht alle `benachrichtigung.stillstand_pruefabstand` (Vorgabe 5 min) nach, wann jede Quelle aus
+  `benachrichtigung.stillstand_quellen` zuletzt etwas abgelegt hat: `echtzeit_aenderung` und `anlage_status` je
+  Quelle, `iris_aenderung` als `iris`. Inaktive Quellen übergeht sie.
+- Nach `benachrichtigung.stillstand_nach` (Vorgabe 30 min) Stille meldet sie einmal „<quelle> liefert keine neuen
+  Daten“, bei neuen Daten „liefert wieder Daten“ mit der Dauer der Pause. Beides steht im Log der Auskunft
+  (Warnung) und geht an `benachrichtigung.ziele`. Längste Pausen in der Aufzeichnung (4 Tage bis 10.10.2026):
+  delfi 4 min, vbn 2 min, vbb 16 min, IRIS 18 min, fasta 20 min.
+- Eigene Schwelle je Quelle (seit 12.11.2026): `benachrichtigung.stillstand_nach_je_quelle`, Vorgabe
+  `{ vbb_rt = "90m" }`. Anlass: VBB (`production.gtfsrt.vbb.de`) lieferte vom 02.11. bis 12.11.2026 16-mal für 31 bis
+  65 min eine leere Antwort (15 Byte, nur Kopf), jedes Mal mit zwei Mails. Längere Pausen von VBB meldet die Auskunft
+  weiter. Einträge müssen in `stillstand_quellen` stehen und dürfen `stillstand_rueckschau` nicht überschreiten;
+  per Umgebung etwa `FS__BENACHRICHTIGUNG__STILLSTAND_NACH_JE_QUELLE__VBB_RT=2h`.
+- Mail: `ziele = ["mail:betrieb@example.org"]`, `smtp_server = "smtp.example.org:25"` (STARTTLS),
+  `smtp_absender = "fahrtenschreiber@example.org"`; `SMTP_BENUTZER` und `SMTP_PASSWORT` stehen in `deploy/.env`.
+  Der Absender braucht SPF, DKIM und DMARC. Nach Änderungen Auskunft
+  und Sammler neu starten; der Sammler nutzt dieselben Ziele für Lücken im Abruf und den Speicher.
+- Versand prüfen: `docker compose run --rm -T --no-deps auskunft meldetest -konfig /konfig/fahrtenschreiber.toml`
+  schickt eine Testmeldung an alle Ziele.
+- Abrufgrenze eines einzelnen Anbieters (seit 12.11.2026): Antwortet ein Host mit 429, pausieren nur die Abrufe an
+  diesen Host (`quellen.<name>.kontingent_je_host`, Vorgabe true). Die übrigen Hosts der Quelle laufen weiter, es
+  entsteht keine Lücke und keine Mail; das Log des Sammlers zeigt die Pause mit `nur_host`, der Rohspeicher den
+  Fehler-Datensatz mit Status 429. Anlass: `yoio.rideatom.com` (drei Yoio-Systeme in `gbfs_de`) antwortete vom
+  02.11. bis 12.11.2026 46-mal mit 429. Jedes Mal hielt das alle Systeme von `gbfs_de` fünf Minuten an und
+  verschickte „Lücke bei gbfs_de“, „gbfs_de läuft wieder“ und teils „Statusseite von sammler meldet nicht gesund“.
+
+### Fahrplan DELFI-Original (seit 07.10.2026)
+
+`auskunft.fahrplan_quelle = delfi_original_gtfs` (2,88 Mio. Fahrten). Der Fahrplan nennt die Nummer
+jeder Fahrt (`trip_short_name`, Spalte `ankunft.zugnummer`, ohne führende Nullen): alle Züge, rund
+drei Viertel der Busse und Straßenbahnen. Die Echtzeit von DELFI passt direkt, gtfs.de, VBB und VBN
+werden zugeordnet.
+
+- Linien der DB Fernverkehr heißen im DELFI-Fahrplan nur „62“. Die Auskunft setzt die IRIS-Gattung
+  der Zugnummer davor („ICE 62“, „IC 62“; `auskunft.iris_gattungen`, `iris_gattungen_tage`). Log
+  „Gattungen aus IRIS übernommen“ (07.10.: 1.196 Zugnummern, 7.124 Fahrten).
+- Flache Sollzeiten (an allen Halten dieselbe Zeit) kommen aus VBN und NAH.SH: 84.330 von 85.954
+  Fahrten ersetzt. Ringlinien werden über die längste gemeinsame Folge von Halten ausgerichtet.
+- DELFI-Original führt manche Haltestelle unter zwei IDs am selben Ort (etwa `de:03241:841:3:845`
+  und `000090841005`); die Zuordnung nimmt bei gleicher ID die Halte im Umkreis mit ähnlichem Namen dazu.
+- gtfs.de-Fahrten mit flachen Sollzeiten (BSAG) werden über Linie, ersten Halt und erste Abfahrt zugeordnet.
+- Probelauf für eine Fahrt ohne Sollzeiten: `docker compose run --rm --no-deps auskunft sollzeiten
+  -konfig /konfig/fahrtenschreiber.toml -fahrt <trip_id>` (zeigt Ersatzfahrten, Halte ohne Gegenstück
+  und den Grund eines Fehlschlags).
+- Stand 07.10.2026: 83,4 % der Halte mit Echtzeit (Berlin 99,5 %, Hamburg 99,3 %, Hannover 94,8 %,
+  Bremen 94,4 %); am 06.10. lief die DELFI-Echtzeit noch kaum (67,7 %).
+- ClickHouse braucht `deploy/clickhouse/speicher.xml`: Ohne diese Datei bricht
+  der Speicherwächter von ClickHouse das Laden des Fahrplans ab.
+
+### Echtzeit aller Quellen
+
+Die Auskunft lädt die Echtzeitquellen aus `auskunft.echtzeit_vorrang` in Rangfolge
+(DELFI-Original, VBB, VBN, gtfs.de). Je Fahrt gilt eine Quelle: Angaben einer Quelle mit
+höherem Rang ersetzen die einer niedrigeren, umgekehrt weichen sie. `ankunft.echtzeit_quelle`
+hält fest, woher die Echtzeit einer Fahrt stammt (Editor-Dimension „Echtzeitquelle“).
+
+- Direkt über die Trip-ID passt eine Quelle, deren Fahrt-Quelle in `auskunft.echtzeit_zuordnung`
+  der Fahrplan der Auskunft ist (oder die dort fehlt).
+- Fremde Quellen werden zugeordnet: Halte über gleiche ID (mit Station und Bahnsteigen) oder
+  Name und Umkreis (`zuordnung_umkreis`, `zuordnung_umkreis_ohne_namen`, `zuordnung_namensanteil`);
+  Fahrten über die Soll-Zeiten ihrer eigenen Sollfahrt (`zuordnung_toleranz`) oder, ohne Sollfahrt,
+  über Prognosen (`zuordnung_frueh`, `zuordnung_spaet`, `zuordnung_drift`). Geprüft werden
+  `zuordnung_pruefhalte` Halte, `zuordnung_mindesthalte` müssen passen. Bei Gleichstand entscheiden
+  Linienname und dann die kleinste Abweichung mit `zuordnung_abstand` Vorsprung; sonst bleibt die
+  Fahrt mehrdeutig und ohne Echtzeit.
+- Gleiche Daten ergeben bei jedem Laden dieselbe Zuordnung (seit 12.10.2026; vorher schwankte etwa
+  `vbb_rt` am 06.10. zwischen 62.848 und 62.852 zugeordneten Fahrten): Ohne Sollfahrt zählt je Halt
+  die neueste Prognose, Gleichstände entscheidet die `trip_id` des Fahrplans, und Angaben im selben
+  Schritt der Zeitleiste stehen nach ihren Werten geordnet. Reihenfolge der Zeilen aus ClickHouse,
+  Zahl der Kerne und Nummerierung der Fahrten spielen keine Rolle. Die Vorgabe von
+  `tag_dateien_stand` stieg dafür auf 2.
+- Echtzeit noch nicht zugeordneter Fahrten wartet im Speicher (höchstens `zuordnung_max_offen`
+  Zeilen je Quelle und Tag) und wird bei neuen Angaben erneut geprüft.
+- Zustand je Tag und Quelle in `/health` (`fahrten_je_quelle`, `gewichen`, `ohne_halt`, `zuordnung`).
+- Probelauf ohne Schreiben: `docker compose run --rm --no-deps auskunft zuordnung -konfig
+  /konfig/fahrtenschreiber.toml -tag 2026-10-07` (lädt Fahrplan und Echtzeit des Tages und zeigt
+  je Quelle Fahrten mit Echtzeit, gewichene Angaben und die Zuordnung).
+
+Probelauf 07.10.2026, 01:25 UTC (Fahrplan `delfi_gtfs`): DELFI-Original 27.194 von 29.260
+Fahrten zugeordnet, VBB 6.147 von 6.574 (5.430 Fahrten zusätzlich zu DELFI), VBN 3.108 von 6.129
+(Halte-IDs der VBN-Echtzeit stehen in keinem Fahrplan; Halt über `stop_sequence` der Sollfahrt),
+gtfs.de 916 Fahrten zusätzlich; zusammen 33.496 Fahrten mit Echtzeit.
+
+Probelauf mit DELFI-Original als Fahrplan (`-e FS__AUSKUNFT__FAHRPLAN_QUELLE=delfi_original_gtfs`),
+ganzer 06.10.2026: 112 s, Speicher bis 4,6 GiB; VBB 62.807 von 63.891 Fahrten zugeordnet, gtfs.de
+505.502 von 543.039 (25.076 mehrdeutig, 12.461 ohne Treffer); zusammen 554.715 Fahrten mit Echtzeit
+(mit `delfi_gtfs` als Fahrplan 568.699). DELFI-Echtzeit lief am 06.10. noch nicht; ab einem vollen
+Tag kommen ihre Fahrten dazu. Fahrten mit Sollfahrt ohne eindeutigen Treffer geben ihre Zeilen frei
+(`abgelegt`), damit `zuordnung_max_offen` für Fahrten ohne Sollfahrt bleibt.
+
+**IRIS als letzte Quelle (seit 09.10.2026).** Die Quelle `auskunft.iris_echtzeit` (Vorgabe `iris`) steht
+zuletzt in `echtzeit_vorrang` und füllt Fahrten ohne GTFS-RT, vor allem den Fernverkehr der DB: Ist-Zeiten und
+ausfallende Halte aus `iris_aenderung`, Zugnummer und Soll aus `iris_plan` (Gattungen
+`iris_echtzeit_kategorien`). Eine Meldung findet ihre Fahrt über Zugnummer (`trip_short_name`) und Soll-Minute am
+Halt, ohne Namen der Bahnhöfe; nur Fahrten der Verkehrsklassen `iris_echtzeit_klassen` (Vorgabe Zug). Schlüssel,
+die auf mehrere Fahrten passen, bleiben ungenutzt. Messung am 08.10.2026: von 6.545 Fernverkehrshalten ohne
+Echtzeit fanden 5.798 (89 %) ihre IRIS-Meldung, 41 waren mehrdeutig. In `ankunft.echtzeit_quelle` steht `iris`.
+
+## Startseite
+
+https://oepnv.net/ zeigt Kennzahlen der Aufzeichnung: Datensätze und Platz je
+Tabelle, Pünktlichkeit, Verspätung und Ausfälle der letzten `auskunft.startseite_tage` Tage
+(aus `ankunft`), Echtzeit je Quelle am laufenden Tag, aktive Autobahn-Baustellen und -Sperrungen,
+NINA-Warnungen. Die Zahlen kommen aus `GET /start/zahlen`; die Auskunft berechnet sie höchstens
+jede `auskunft.startseite_takt` im Hintergrund neu. Aus zwei Messungen ergibt sich der Zuwachs je
+Sekunde, mit dem die Seite die Zähler live weiterzählt.
+
+Die Tabelle „Pünktlichkeit nach Gattung“ zeigt je Betriebstag Fern- und Nahverkehr als Summe und
+darunter die Gattungen (ICE, IC, EC, Railjet, RE, RB, S-Bahn, U-Bahn, Straßenbahn, Bus, Fähre …).
+
+### Gattungen (`auskunft.gattungen`)
+
+Jeder Eintrag lautet `"Gattung|Bereich|Verkehrsarten|Muster"`; die erste passende Regel gilt,
+sonst „ohne Zuordnung“. Verkehrsarten sind GTFS-`route_type`s als Zahlen oder Bereiche
+(`2,100-117`), das Muster ein regulärer Ausdruck (RE2) auf den Liniennamen (`^ICE( |[0-9]|$)`).
+Beides darf leer sein. Startseite und Editor-Dimensionen „Gattung“ und „Fern- oder Nahverkehr“
+nutzen dieselben Regeln. Eine neue Gattung ist ein neuer Eintrag; die Faktentabelle bleibt
+unverändert, weil die Zuordnung bei jeder Abfrage aus `linie` und `route_type` entsteht.
+
+
+## Oberfläche
+
+- `/` Normalansicht: hell, in Sätzen (Warum es hakt, Wo Verspätung entsteht, Wann es gut läuft, So kommst du gut an); Daten aus `/erkunden/abfrage` und `/muster/*`.
+- `/karte` Expertenmodus: eine Karte mit dem Umschalter Lage · Erkunden · Abfrage (`?ansicht=erkunden|abfrage`). Erkunden und Abfrage laufen eingebettet in der Werkbank; `/erkunden` und `/editor` leiten ohne Einbettung dorthin um, ein geteilter Erkunden-Link behält seinen Zustand (`&e=`).
+- Rahmen und Kopfleiste: `/gestalt/rahmen.css`, `/gestalt/rahmen.js`; Panel „Der Tag“: `/gestalt/tag.js`; gemeinsamer Datenteil: `/gestalt/gemeinsam.js`. Gestaltung in `DESIGN.md`.
+- Die CSP (`auskunft.oeffentlich_csp`) braucht `child-src 'self'` für die Werkbank.
+- Frühere Adressen `/entwurf/*` leiten auf `/` um.
+
+## Verspätungskarte
+
+Die Auskunft liefert unter `/karte` eine Karte mit echten Daten: Bahnhöfe und
+Halte nach mittlerer Verspätung, Abschnitte zwischen zwei Halten nach
+Verspätungszuwachs, dazu Autobahn-Baustellen und NINA-Warnungen. Die Grundkarte
+ist im Bedienfeld wählbar (`karte_stile`): OpenFreeMap (OpenStreetMap, weltweit)
+ist die Vorgabe, im Dunkelmodus die dunkle Variante (`karte_stil_dunkel`);
+basemap.de (BKG) zeigt nur Deutschland. Die Wahl merkt sich der Browser. Bis Zoomstufe 8 zeigt die Karte Züge und S-Bahnen, darüber
+auch U-Bahn, Tram und Bus.
+
+**Öffentlich:** Ein Reverse-Proxy beendet TLS und leitet zum Port 8083 der Auskunft. Dieser Port liefert nur `/karte`, `/karte/*` und `/editor`, dazu
+Sicherheitsköpfe (`auskunft.oeffentlich_csp`); `/reise`, `/health` und `/metrics`
+gibt es nur intern auf Port 8082. Der Port 8083 wird in `.env` mit
+`FS_AUSKUNFT_OEFFENTLICH=0.0.0.0:8083` freigegeben (Vorgabe `127.0.0.1:8083`).
+
+**Länder-Sperre** (seit 15.10.2026, `auskunft.sperr_*`): Besucher aus den Ländern in `auskunft.sperr_laender` bekommen am öffentlichen Port 403 mit `sperr_text`. Die Netze eines Landes holt die Auskunft aus den Listen von ipdeny.com (`sperr_quelle_v4`, `sperr_quelle_v6`), legt sie in `sperr_ordner` ab (auf dem Server `/tage/sperrlisten`) und holt sie alle `sperr_auffrischen` neu; misslingt ein Abruf, gilt die bisherige Liste weiter, eine Fehlerseite ersetzt sie nie. Die Adresse des Besuchers steht in der Kopfzeile `sperr_ip_kopf` (der Proxy setzt `X-Real-Ip`). Zähler `fahrtenschreiber_sperre_abgewiesen_total{land}` und `fahrtenschreiber_sperre_netze{land,familie}` auf Port 8082 unter `/metrics`; Log „Sperrliste geladen“. Weitere Länder: Code in `sperr_laender` ergänzen und die Auskunft neu starten. Eigene Adressen, die immer durchkommen sollen, in `sperr_ausnahmen`. Die Listen sind nach Ländern geführt und nie ganz genau: ein Besucher mit VPN außerhalb des Landes kommt durch, selten trifft es Adressen in anderen Ländern.
+
+**Adresse https://oepnv.net:** Die Instanz von oepnv.net zeigt nur Karte und Editor. Die Schreibweisen `opnv.net`, `www.opnv.net` und `www.oepnv.net` leiten dauerhaft (308) mit Pfad und Query auf `oepnv.net` weiter.
+
+Die Schieberegler für Tag und Uhrzeit beginnen beim ersten Abruf der Echtzeit
+(`aufzeichnung_ab` in `/karte/konfig`, 06.10.2026, 02:09). Abspielen hält bei der aktuellen Zeit an
+(`karte_abspielen_schritt`, `karte_abspielen_takt`); eine Zeit in der Zukunft trägt den Hinweis
+„Prognose“. Mittlere und höchste Verspätung zählen nur Fahrten mit Echtzeit; Abschnitte entstehen nur
+aus Fahrten mit Echtzeit.
+
+### Strecken und Durchfahrten (seit 07.10.2026)
+
+- Ein Abschnitt ohne Halt dazwischen (ICE Wittenberge – Berlin-Spandau) folgt dem kürzesten Weg über
+  Bahnhöfe, die andere Züge auf dem Weg bedienen. Grundlage ist das Streckennetz aus allen Abschnitten
+  der Verkehrsklassen `karte_strecke_klassen` im Fahrplan, einmal je Fahrplan gebaut. Abschnitte ab
+  `karte_strecke_ab` Metern (10 km); der Weg darf höchstens `karte_strecke_umweg` Prozent der Luftlinie
+  lang sein (130 %), sonst bleibt der Strich gerade. Lange Sprünge auf dem Weg werden selbst verfeinert.
+- Durchfahrten sind gestrichelt und seitlich versetzt gezeichnet, die durchfahrenen Bahnhöfe als hohle
+  Ringe. Ein Klick listet alle Verbindungen an der Stelle mit Linien, Kennzahlen und den Bahnhöfen ohne
+  Halt und hebt die gewählte hervor.
+- Das Bahnhofs-Popup nennt Züge, die ohne Halt durchfahren (kursiv), mit einer Zeit, die nach dem Weg
+  zwischen den Nachbarhalten geschätzt ist.
+- Darstellung „automatisch“ zeigt bis `karte_strecken_bis_zoom` (7) Strecken: je Stück zwischen zwei
+  Bahnhöfen zusammengefasst, Zuwachs nach Fahrten gewichtet. Darüber einzelne Verbindungen.
+
+Aufruf vom Arbeitsplatz über einen Tunnel (auch für die internen Pfade):
+
+```bash
+ssh -N -L 18082:127.0.0.1:8082 fahrtenschreiber
+```
+
+Danach `http://127.0.0.1:18082/karte` öffnen.
+
+| Pfad | Liefert |
+|---|---|
+| `/karte/konfig` | Grundkarte, Bibliothek, Zoomstufen, Zeitfenster, Verkehrsmittel |
+| `/karte/lage?zeit&wissen=ist\|stand&verkehr&rahmen` | Halte und Abschnitte als GeoJSON |
+| `/karte/halt?id&zeit&wissen&verkehr` | Fahrten eines Halts im Zeitfenster, mit Durchfahrten (`durchfahrt: true`), höchstens `karte_halt_max_fahrten` |
+| `/karte/baustellen?zeit&rahmen&linien=0\|1` | Autobahn-Ereignisse im Stand des Zeitpunkts, aus `autobahn_ereignis` |
+| `/karte/baustelle?id&zeit` | ein Autobahn-Ereignis mit Beschreibung und Linie |
+| `/karte/warnungen` | aktuelle NINA-Warnflächen (mowas, dwd, lhp, police) |
+
+- Antworten der Karte gehen kompakt und, wenn der Browser es annimmt, gzip-gepackt raus.
+  `/karte/lage` nutzt kurze Schlüssel ohne Namen (Legende in `/karte/konfig` unter
+  `schluessel`); Namen liefert `/karte/namen?ids=…` beim Klick.
+- Tages-Speicher: Die Auskunft hält höchstens `tage_im_speicher` Tage und
+  `echtzeit_max_aenderungen` Änderungen (Vorgabe 100 Mio., rund 16 Byte je Änderung);
+  darüber weicht der am längsten ungenutzte Tag. Die Karte lädt nur Tage, deren
+  Fahrten das Zeitfenster erreichen. Speicher des Dienstes: `FS_AUSKUNFT_SPEICHER`
+  und `FS_AUSKUNFT_GOMEMLIMIT` (auf der VM 16g und 14GiB).
+- Geschwindigkeit: Eine Kartenlage rechnet auf `karte_rechenkerne` Kernen (compose
+  gibt `auskunft` 4 Kerne, `FS_AUSKUNFT_CPUS`). `vorladen` holt beim Start die Tage,
+  die die Karte für „jetzt“ braucht. Der Browser darf Lagen `karte_cache_frisch`
+  (30 s) bzw. bei Zeitpunkten älter als `verspaetung_puffer` `karte_cache_alt`
+  (10 min) wiederverwenden. Die Seite lädt einen Rand von `karte_rand_prozent`
+  (50 %) je Seite und in der Übersicht ganz Deutschland; beim Verschieben fragt sie
+  erst außerhalb davon neu.
+- Autobahn-Ereignisse folgen dem Zeitregler, denn sie kommen aus der Aufzeichnung
+  (seit 06.10.2026). NINA-Warnungen zeigen immer den aktuellen Stand; die Listen
+  zeichnet die Quelle `nina` zusätzlich auf (Tabelle `dokument`).
+- Einstellungen in `[auskunft]`: `karte_fenster`, `karte_max_objekte`,
+  `oeffentlich_adresse`, `oeffentlich_csp`, `karte_stile`, `karte_stil_dunkel`, `karte_sprache`, `karte_bibliothek`, `karte_bahn_bis_zoom`, `baustellen_dienste`,
+  `baustellen_linien_ab_zoom`, `nina_url`, `nina_quellen`, `nina_abstand`, `nina_max`.
+- Ist NINA nicht erreichbar, meldet die Karte das unter der Statuszeile; die
+  übrigen Ebenen arbeiten weiter.
+- Ortsnamen auf den OpenStreetMap-Karten in `karte_sprache` (Vorgabe de), sonst Landessprache.
+- Ladeanzeige: Dauert eine Anfrage länger als `karte_lade_leiste_ab` (200 ms),
+  läuft oben eine Leiste. Ab `karte_lade_hinweis_ab` (3 s) erklärt ein Hinweis
+  über der Karte, was gerade lädt, etwa die Echtzeit eines neuen Tages oder die
+  Grundkarte.
+
+## Gleise und Strecken (OpenStreetMap, ODbL)
+
+Der Dienst `gleise` legt jeden Abschnitt zwischen zwei Stationen (Züge, S-Bahn, U-Bahn und Tram,
+`gleise.klassen`) auf die Gleise von OpenStreetMap. Die Karte zeichnet die Abschnitte danach entlang der
+Gleise; fehlt ein Verlauf, folgen sie wie bisher den Bahnhöfen.
+
+| Schritt | Wie |
+|---|---|
+| Auszüge | `gleise.osm_urls` (Geofabrik: Deutschland und zehn Nachbarländer, zusammen rund 19 GB) nach `/daten/gleise/<Name>.osm.pbf`, je Auszug neu wenn älter als `gleise.osm_alter` (7 Tage), bedingt mit `If-Modified-Since`; Wege an Grenzen zählen einmal |
+| Gleisnetz | zwei Durchgänge über den Auszug: Wege mit `railway` in `gleise.arten`, ohne `service` aus `gleise.ohne_service`, dann die Koordinaten ihrer Punkte; Kanten zwischen Weichen |
+| Abschnitte | Paare aufeinanderfolgender Halte aus der neuesten Version von `auskunft.fahrplan_quelle`, je Paar von Stationen das Bahnsteigpaar mit den meisten Fahrten |
+| Anlegen | Gleise im Umkreis `gleise.fang` um die Bahnsteige (bis `gleise.kandidaten`), kürzester Weg (A*), höchstens `gleise.umweg` Prozent der Luftlinie; Vereinfachung je `gleise.toleranzen` (10, 100, 500 m) |
+| Ergebnis | `/daten/gleise/strecken.json.gz`; die Auskunft liest es als `/gleise/strecken.json.gz` (`auskunft.karte_strecken_datei`) und prüft je `karte_gleise_pruefen`, ob es neu ist |
+| Stufe | je Zoomstufe der Karte (`karte_gleise_ab_zoom`: 10 m ab Zoom 12, 100 m ab Zoom 9, darunter 500 m) |
+| Takt | `gleise.takt` (6 h): neue Runde nur bei neuem Fahrplan oder Auszug; Strecken mit gleichem OSM-Stand werden übernommen |
+
+- Einrichten: Verzeichnis anlegen, bevor die Auskunft startet (sonst legt Docker es für root an):
+  `sudo install -d -o 65532 -g 65532 /daten/fahrtenschreiber/daten/gleise`
+- Eine Runde von Hand: `docker compose run --rm --no-deps gleise gleise -konfig /konfig/fahrtenschreiber.toml -einmal`
+- Log: „OSM-Auszug geladen“, „Gleisnetz gelesen“, „Strecken geschrieben“ (mit `gelegt`, `ohne_gleis`,
+  `ohne_weg`, `linien_ohne_gleis`). Abschnitte ohne Strecke stehen mit Grund, Verkehrsart und Abstand zum
+  nächsten Gleis in `/daten/gleise/ohne_strecke.csv` (`gleise.bericht`, nur auf dem Server).
+- **Linien ohne Gleis:** Linien mit route_type aus `gleise.pruefe_typen` (Straßenbahn), deren Halte zu
+  weniger als `pruefe_anteil` Prozent (50) im Umkreis `pruefe_abstand` (300 m) an einem Gleis liegen,
+  kommen als `linien_ohne_gleis` mit `ersatz_typ` (3, Bus) in die Streckendatei; Halte außerhalb
+  Deutschlands zählen nicht. Die Auskunft führt sie beim Laden des Fahrplans als Bus
+  (`auskunft.linien_ohne_gleis`, Log „Linien ohne Gleis mit neuem Typ geführt“). Liegen genug Halte an einer
+  Gleisart aus `gleise.typ_je_art` (`funicular|7`), bekommt die Linie diesen Typ. Stand 07.10.2026: 32
+  Buslinien (29 VLP Ludwigslust-Parchim, 3 VVR Vorpommern-Rügen; Straßenbahn-Variante nur am 19. und
+  20.09.2026) und die Künzelsauer Bergbahn als Standseilbahn (7); Meldung an DELFI als Entwurf in
+  `docs/meldungen/2026-10-07-delfi-route-type-0.md`.
+
+**Busse auf dem Straßennetz (Dienst `strassen`).** Derselbe Dienst mit `-netz strassen` legt die Abschnitte der
+Busse (`strassen.klassen`) auf das Straßennetz von OpenStreetMap: Wege mit `highway` in `strassen.arten`, ohne
+`service` aus `strassen.ohne_service` (Parkplätze, Einfahrten), Fang 60 m, Umweg bis 300 %. Nur der Auszug
+Deutschland (rund 4 GB, `strassen.osm_alter` 28 Tage); Netz und Ergebnis unter `/daten/gleise/strassen/`, die
+Auskunft liest `/gleise/strassen/strassen.json.gz` (`auskunft.karte_strassen_datei`). Eigener Dienst in
+`deploy/compose.yml` mit mehr Speicher (`FS_STRASSEN_SPEICHER`, Vorgabe 12 GB; `FS_STRASSEN_GOMEMLIMIT` 9 GiB).
+Die Karte im Überblick nimmt für ein Stück zwischen zwei Halten zuerst den Gleisweg, dann den Weg über
+durchfahrene Bahnhöfe, dann den Verlauf laut Fahrplan, wenn er vom geraden Weg abweicht, dann die Straße.
+Eine Runde von Hand: `docker compose run --rm --no-deps strassen gleise -netz strassen -konfig /konfig/fahrtenschreiber.toml -einmal`.
+- **Ausland:** Seit 07.10.2026 mit den Auszügen von Österreich, Schweiz, Tschechien, Polen, Niederlande,
+  Belgien, Luxemburg, Dänemark, Frankreich und Italien. Die Prüfung der Linien ohne Gleis zählt weiter nur
+  Halte in Deutschland.
+
+### Lizenz
+
+- **OpenStreetMap:** Daten © OpenStreetMap-Mitwirkende, Open Database License 1.0 (ODbL).
+- **Namensnennung:** Die Karte nennt in der Zuschreibung „Strecken: © OpenStreetMap-Mitwirkende“ mit
+  Link auf https://www.openstreetmap.org/copyright und auf die Streckendatei; die Legende erklärt die
+  Quelle. Das genügt für das Kartenbild (ein „Produced Work“ nach ODbL 4.3).
+- **Share-Alike:** Die Streckendatei ist eine aus OSM abgeleitete Datenbank und wird öffentlich genutzt.
+  Sie steht deshalb vollständig unter ODbL 1.0 zum Download unter `/karte/strecken-odbl.json.gz`
+  (Felder `lizenz`, `quellen`, `osm_stand`, `hinweis` in der Datei) und ist reproduzierbar aus dem
+  Quelltext (ODbL 4.6).
+- **Trennung:** OSM-Daten fließen nicht in ClickHouse und nicht in andere Tabellen. Die übrigen Daten des
+  Fahrtenschreibers bleiben damit außerhalb der ODbL.
+- **DELFI:** Die Streckendatei enthält Haltestellen-Kennungen aus dem DELFI-Fahrplan (Creative Commons BY);
+  die Datei nennt DELFI e.V. als Quelle.
+- **Geofabrik:** Abruf mit eigenem User-Agent höchstens wöchentlich und bedingt (`If-Modified-Since`).
+- **Bibliothek:** `github.com/paulmach/osm` (MIT).
+
+## Erkunden
+
+https://oepnv.net/erkunden zeigt den gewählten Ausschnitt (Zeitraum, Filter als Chips)
+mit Kacheln (Pünktlichkeit, Verspätung, Ausfälle, Halte, Echtzeitanteil), Verlauf je Tag oder Stunde und
+Bestenlisten je Dimension (`editor.erkunden_dimensionen`). Klick auf einen Wert filtert, mit Umschalttaste
+schließt er aus; der Zustand steht in der Adresse. Reiter „Karte“ (Bahnhöfe, Farbe nach Kennzahl) und
+„Pivot“ (Perspective, `editor.perspective_url`). Entwurf: `docs/superpowers/specs/2026-10-07-erkunden-design.md`.
+
+| Teil | Wo |
+|---|---|
+| Schnittstelle | `GET /erkunden/verzeichnis`, `POST /erkunden/abfrage` (Kacheln, Verlauf, Listen), `POST /erkunden/karte`, `POST /erkunden/pivot` (CSV) |
+| Verdichtung | `ankunft_linie` (je Tag, Stunde, Linie, Bundesland, Echtzeitquelle), `ankunft_bahnhof` (je Tag, Bahnhof, Linie) und `ankunft_tag` (eine Zeile je Tag mit den einzeln gezählten Fahrten); der Faktenschreiber baut einen Tag nach jeder Runde neu (`editor.verdichten`) und holt fehlende Tage nach. Beim Nachholen entstehen nur die Tabellen, die für den Tag noch keine Zeilen haben (so füllt sich eine neu hinzugekommene Tabelle für alle alten Tage, ohne die anderen noch einmal zu bauen) |
+| Tabellenwahl | je Teilabfrage die kleinste Tabelle mit allen Spalten (`spalten` je Dimension, `ausdruck_verdichtet` je Kennzahl im Verzeichnis), sonst `ankunft` |
+| Grenzen | wie der Editor (Benutzer `editor`), dazu `editor.parallel_je_anfrage`, `editor.warten`, `editor.liste_max`, `editor.karte_max_bahnhoefe`, `editor.pivot_max_zeilen` |
+
+- Messung 07.10.2026 (2 Tage, 16,7 Mio. Zeilen in `ankunft`, 0,36 Mio. in `ankunft_linie`, 0,93 Mio. in
+  `ankunft_bahnhof`): volle Anfrage mit 9 Listen 0,3–0,4 s, Karte 0,08 s, Pivot 0,05 s.
+- Die Verteilung `verteilung` zählt gefahrene Halte mit Echtzeit je angefangener Verspätungsminute (0 bis 60,
+  61 = mehr): Pünktlichkeit für jede Toleranz bis 60 min exakt; der 90-%-Wert hat Minutengenauigkeit.
+- Neu verdichten eines Tages: Zeilen des Tages in `ankunft_linie` und `ankunft_bahnhof` löschen; die nächste
+  Runde holt ihn nach.
+- Die CSP der öffentlichen Seiten erlaubt `cdn.jsdelivr.net`, `blob:` und `'wasm-unsafe-eval'` für Perspective.
+
+### Fahrten ohne Sollzeiten
+
+Der DELFI-Fahrplan (gtfs.de und DELFI-Original) enthält für rund 3 % der Fahrten an allen Halten dieselbe
+Zeit, vor allem in Niedersachsen, Bremen und Schleswig-Holstein (üstra und GVH 99 %, BSAG 40–72 %,
+Braunschweig, Göttingen, Kiel, Lübeck). Jede Ist-Zeit erschiene dort als Verspätung. Die Auskunft markiert
+solche Fahrten beim Laden (`auskunft.sollzeiten_mindesthalte`, Log „Fahrten ohne verwertbare Sollzeiten“,
+`/health` → `fahrten_ohne_sollzeiten`); die Faktentabelle schreibt sie mit Status `ohne_sollzeiten` und ohne
+Echtzeit, Karte und Reiseauskunft lassen sie aus.
+
+Vorher übernimmt die Auskunft die Zeiten aus den Quellen `auskunft.sollzeiten_ersatz` (Vorgabe `vbn_gtfs`,
+Connect: Niedersachsen und Bremen, und `nahsh_gtfs`, NAH.SH: Schleswig-Holstein): gleiche Linie, erste Abfahrt höchstens
+`auskunft.sollzeiten_toleranz` entfernt, gleicher erster Halt; mindestens `auskunft.sollzeiten_anteil` Prozent
+der Halte müssen sich finden, Lücken werden aufgefüllt. Log „Sollzeiten übernommen“. Stand 07.10.2026:
+44.646 von 50.195 Fahrten ersetzt (2 s); BSAG am 06.10. mit 120.192 Halten in der Wertung (86,8 % pünktlich),
+Großraumverkehr Hannover 147.951 (87,4 %). Mit NAH.SH (seit 07.10.2026 10:48 UTC aufgezeichnet) 44.919
+ersetzt; ohne Ersatz bleiben 5.276 Fahrten: Bürgerbusse und Anrufsammeltaxis (ohne feste Zeiten) sowie
+einzelne Linien von BSAG, Region Braunschweig und Emden, deren Startzeit oder Linienname im VBN-Fahrplan
+abweicht.
+
+Fahrten mit gleichen Halten und Zeiten teilen im Speicher ihre Positionen, auch über Linien hinweg (DELFI: Linie
+4 und N4 der VBN, 216 und 226 des VRB). Jede Fahrt sucht ihren Ersatz zu den unveränderten Zeiten; bekommen
+Fahrten mit geteilten Positionen verschiedene Zeiten, erhält jede eigene Positionen, Fahrten ohne Ersatz behalten
+die alten (Log „Sollzeiten übernommen“ → `mit_eigenen_positionen`). Bis 12.10.2026 schrieb jede Linie ihre Zeiten
+in die geteilten Positionen, und die zufällige Reihenfolge entschied, welche blieb: Bei jedem Laden derselben
+Version hatten so einzelne Fahrten andere Sollzeiten und verloren in den Tagesdateien ihre Echtzeit. Die Vorgabe
+von `tag_dateien_stand` stieg dafür auf 3. Die kaputten Fahrten in Kiel und Lübeck betreffen das DELFI-Original; dort greift NAH.SH nach der
+Umstellung (Plan 4, Phase 3).
+
+## Abfrage-Editor
+
+https://oepnv.net/editor beantwortet Fragen zu Pünktlichkeit,
+Verspätung und Ausfällen, aufgeteilt nach bis zu `editor.max_dimensionen` Dimensionen (Vorgabe 5): Tag, Monat,
+Kalenderwoche, Stunde, Tageszeit, Wochentag, Werktag, Uhrzeit, Verkehrsmittel, Gattung, Fern- oder Nahverkehr,
+Betreiber, Linie, Bahnhof, Richtung, Bundesland, Kreis, Gemeinde, Tagesart, Feiertag, Schulferien, Wetterwarnung, Wetterereignis, Lage im Laufweg, Status des Halts, Verspätungsklasse, Vorlauf der
+Meldung, Echtzeit und Echtzeitquelle. Ab vier Dimensionen zeigt die Antwort eine Tabelle je Kombination.
+„Im Pivot weiter“ öffnet `/erkunden` im Reiter Pivot mit Kennzahl, Zeitraum, Toleranz, Bedingungen und
+Dimensionen der Frage; alle Dimensionen stehen dort als aufklappbare Ebenen. Design und Plan:
+`docs/superpowers/specs/2026-10-07-abfrage-editor-design.md`.
+
+| Teil | Wo |
+|---|---|
+| Faktentabelle | `ankunft` (je Betriebstag, Fahrt und Halt eine Zeile), Stand je Tag in `ankunft_lauf` |
+| Faktenschreiber | im Dienst `auskunft`, Takt `editor.schreibtakt`; schreibt Fahrten, deren Ende plus `auskunft.verspaetung_puffer` vorbei ist; holt Tage ab `editor.ab_tag` nach |
+| Verzeichnis | `internal/abfrage/verzeichnis.toml` (Kennzahlen, Dimensionen, Vorlagen); eine neue Dimension ist ein neuer Eintrag |
+| Schnittstelle | `GET /editor/verzeichnis`, `POST /editor/werte` (Dimension, Suche, Frage: Zeitraum und übrige Bedingungen schränken die Vorschläge ein), `POST /editor/abfrage` |
+| Leser | ClickHouse-Benutzer `editor` (nur `SELECT` auf `ankunft`, `ankunft_lauf`), Profil `editor_profil` mit Zeit- und Speichergrenze; Kennwort `CLICKHOUSE_EDITOR_PASSWORT` in `.env`  |
+| Bundesland | aus der Koordinate der Station und den Landesgrenzen des BKG (VG2500, `editor.grenzen_url`) |
+| Kreis, Gemeinde | aus der Koordinate und den Gemeindegrenzen des BKG (VG250, `editor.gemeinden_url`, rund 40 MB), Kreisnamen aus VG1000 (`editor.kreise_url`); Spalten `landkreis`, `gemeinde`, `ags` (achtstelliger Gemeindeschlüssel). Abruf bei jedem Start der Auskunft im Hintergrund, bis zu `editor.grenzen_versuche` Mal; Log „Gemeinden geladen“ |
+| Tagesart, Feiertag, Ferien | je Halt aus dem Land des Gemeindeschlüssels und der OpenHolidays API (`editor.feiertage_url`, `editor.ferien_url`, je Jahr ein Abruf, im Speicher der Auskunft); Stufen Werktag Schulzeit, Werktag Schulferien, Samstag, Sonntag, Feiertag, ohne Kalender (Ausland). Feiertage nur für Teile eines Landes (etwa Augsburger Friedensfest) zählen nicht. Fehlt der Kalender, bleibt die Spalte leer und der Log meldet „Feiertage und Ferien nicht geladen“ |
+| Wetterwarnung | je Halt die ernsteste DWD-Warnung für die Gemeinde zur Soll-Zeit (Warnzelle „8“ + Gemeindeschlüssel) aus `dwd_warnung` (`editor.wetter_quellen`, `wetter_dringlichkeit`, `wetter_vorlauf`); Spalten `wetter` (CAP-Schwere Minor bis Extreme, „keine“, leer = nicht erfasst) und `wetter_ereignis`. Ein Update oder Cancel beendet die Warnung, auf die es sich bezieht |
+
+- Klassen: `editor.verspaetungsklassen` (Obergrenzen in Minuten, Vorgabe 2, 5, 10, 15, 30, 60) und
+  `editor.vorlaufklassen` (Vorgabe 5, 15, 30, 60, 120). Die Obergrenze gehört zur Klasse, wie bei der Toleranz.
+- Lage im Laufweg steht in der Spalte `lage` (start, unterwegs, ziel) und ist ab dem 08.10.2026 gefüllt;
+  ältere Tage zeigen „nicht erfasst“, bis sie neu geschrieben sind.
+- Zug- oder Fahrtnummer aus `trip_short_name` von DELFI-Original (seit 07.10.2026, siehe Auskunft).
+- Eine Linie ist Linienname und Betreiber (etwa „RE4 · National Express“), weil gleiche Namen in vielen Regionen vorkommen. DELFI liefert kein Fahrtziel; als Richtung gilt der Endhalt.
+- Grundmenge der Kennzahlen sind Halte mit Echtzeit; ausgefallene und ausgelassene
+  zählen als unpünktlich. gtfs.de meldet Ausfälle als „alle Halte ausgelassen“; solche
+  Fahrten stehen als `ausgefallen` in der Tabelle.
+- Umfang: rund 16 Mio. Zeilen am Tag, nach dem Zusammenführen der Teile rund 120 MiB.
+- Prüfen: `SELECT tag, count(), argMax(abgeschlossen, geschrieben) FROM ankunft_lauf …`
+  bzw. `SELECT tag, count() FROM ankunft GROUP BY tag`; Log der Auskunft „Faktentabelle geschrieben“.
+- Je Tag eine Partition (seit 08.10.2026; ältere Datenbanken stellt die Auskunft beim Start um,
+  Log „Faktentabelle ankunft umgestellt“).
+- Neu schreiben: `docker compose exec -T auskunft /fahrtenschreiber fakten-neu -konfig /konfig/fahrtenschreiber.toml -von 2026-10-06 -bis 2026-10-07`.
+  Die Auskunft merkt die Tage vor; ihre nächste Runde löscht sie per `DROP PARTITION` (sofort von der Platte)
+  und setzt den Stand zurück, die folgenden Runden schreiben sie neu (je Runde höchstens
+  `editor.nachholen_je_runde` nicht geladene Tage, je Auftrag höchstens `editor.neu_schreiben_max_tage` Tage).
+  Zeilen bitte nie per `DELETE` entfernen: ClickHouse blendet sie nur aus und behält sie auf der Platte.
+- Zwischenspeicher der Auswertungen: Antworten zu festen Tagen hält die Auskunft `editor.zwischenspeicher_fest`
+  lang (Vorgabe 24 h), alle übrigen `editor.zwischenspeicher` lang; zusammen höchstens
+  `editor.zwischenspeicher_max_mb` (als JSON gemessen, im Arbeitsspeicher 0,7- bis 1,6-mal so viel). Fest ist ein
+  Tag, sobald `ankunft_lauf` ihn als abgeschlossen führt oder der Faktenschreiber `editor.zwischenspeicher_nachlauf`
+  über sein Ende hinaus geschrieben hat (Vorgabe 6 h; danach kommen nur vereinzelte Nachzügler, am 09.10.2026 rund
+  100 Zeilen eines Tages mit 16 Mio.). Löscht der Faktenschreiber einen Tag für `fakten-neu`, verwirft die Auskunft
+  sofort alle festen Antworten; bis der Tag wieder fest ist, gelten neue Antworten zu ihm als offen.
+
+### Geschwindigkeit der Abfragen (Stand 11.10.2026)
+
+Gemessen auf dem Server ohne Zwischenspeicher; Ausgangslage aus `system.query_log` der letzten 24 Stunden.
+
+| Abfrage | vorher | nachher | Wie |
+|---|---|---|---|
+| Suche beim Tippen, ein Tag | 0,24–0,66 s | 0,09–0,19 s | kleinste Tabelle mit allen Spalten (`ankunft_bahnhof`), Dimensionen mit `zusatz_spalten` |
+| Suche beim Tippen, 30 Tage | 1,1–4,1 s | 0,36–1,08 s | ebenso |
+| Netz einer Linie oder eines Zugs | 3,0–3,6 s | 0,46–0,72 s | `planFahrten` mit Vorfilter auf `gtfs_fahrt`, Name je Linie per Fensterfunktion, Verläufe über die Obermenge |
+| Verbindungen am Bahnhof Hamburg Hbf | 4,5–8,1 s | 1,4–1,7 s | ebenso; Gleis- und Straßendatei lädt die Auskunft beim Start |
+
+Ein Bahnhof im Überblick stellt rund 15 Anfragen zugleich. Auf dem Server deshalb `[editor] gleichzeitig = 8`
+(Vorgabe 4, ClickHouse hat 6 Kerne): Köln Hbf am 08.10., kalt nach einem Neustart, war mit 4 Plätzen nach 4,8 s
+fertig, mit 8 nach 2,8 s.
+
+Im Hintergrund: Beginn der Aufzeichnung einmal am Tag (vorher je Minute 257 Mio. Zeilen), Wächter für stille
+Quellen mit Grenze auf `start_datum` (190 → 55 Mio. Zeilen), Startzahlen der Tage vor gestern einmal am Tag.
+Vorschläge, Treffer-Halte, Richtungen und Verläufe sind bei Gleichstand fest gewählt: gleiche Frage, gleiche Antwort.
+
+Offen: Die Zuordnung fremder Echtzeit schwankt zwischen zwei Ladevorgängen um einige Dutzend Fahrten
+(VBB am 06.10.: 62.848 oder 62.852 von rund 63.000).
+
+## Rückweg
+
+`docker compose down` stoppt den Sammler. Die Rohdaten unter `FS_DATEN` bleiben vollständig erhalten.
+
+### Sicht „Zahlen“ und Zusammenhänge aus verdichteten Tabellen (seit 19.11.2026)
+
+Anlass: Die Sicht „Zahlen“ zeigte „Das Laden dauert gerade etwas“, „Zahlen des Tages“ endete mit Fehler. Der Verlauf über
+`editor.zahlen_tage` (60) Tage zählte die Fahrten je Tag exakt (`uniqExact(fahrt)`) über die ganze Tabelle `ankunft`
+(651 Mio. Zeilen) und überschritt `editor.max_speicher` (2 GiB): ClickHouse meldete `MEMORY_LIMIT_EXCEEDED` (Code 241)
+nach 14 s, in `system.query_log` am 17. und 19.11.2026 mehrfach. „Zusammenhänge“ las für jede Gruppe alle Zeilen (6 bis
+13 s je Abfrage, fünf Abfragen nacheinander).
+
+- Der Verlauf liest `ankunft_tag`; die Fahrten stehen dort einzeln, weil sie sich aus `ankunft_linie` nicht ableiten
+  lassen (eine Fahrt gehört zu vielen Stunden). Die Zählwerte haben dieselben Namen wie in `ankunft_linie`, deshalb gelten
+  die Ausdrücke aus `verzeichnis.toml` unverändert.
+- Zusammenhänge liest `ankunft_linie` (18 Mio. statt 651 Mio. Zeilen). Die Pünktlichkeit kommt aus der Verteilung je
+  Minute; die Toleranz zählt in ganzen Minuten (`editor.toleranz_vorgabe`, höchstens 60). Gemessen über 60 Tage: 0,1 bis
+  0,2 s je Abfrage, Ergebnisse gegen die Abfrage über `ankunft` an zwei Tagen verglichen und gleich.
+- Mit `editor.verdichten = false` laufen beide Sichten wie bisher über `ankunft`; dieser Weg braucht für 60 Tage mehr
+  Speicher, als die Vorgabe erlaubt.
+- Beim ersten Start nach dem Ausrollen baut der Faktenschreiber `ankunft_tag` für alle vorhandenen Tage nach (Log
+  „Faktentabelle verdichtet“ mit `nachgeholt`). Die Runde für den heutigen Tag folgt danach.
+- Rückweg: Dienste auf das vorige Image zurücksetzen. `ankunft_tag` stört die ältere Fassung nicht; sie liest die Tabelle nicht.

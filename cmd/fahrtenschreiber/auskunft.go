@@ -1,0 +1,377 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/brightcolor/oepnv.net/internal/abfrage"
+	"github.com/brightcolor/oepnv.net/internal/datenbank"
+	"github.com/brightcolor/oepnv.net/internal/editor"
+	"github.com/brightcolor/oepnv.net/internal/einstellungen"
+	"github.com/brightcolor/oepnv.net/internal/gattung"
+	"github.com/brightcolor/oepnv.net/internal/grenzen"
+	"github.com/brightcolor/oepnv.net/internal/kalender"
+	"github.com/brightcolor/oepnv.net/internal/nutzung"
+	"github.com/brightcolor/oepnv.net/internal/rekonstruktion"
+	"github.com/brightcolor/oepnv.net/internal/sperre"
+	"github.com/brightcolor/oepnv.net/internal/status"
+)
+
+// befehlAuskunft startet den Dienst für die Rekonstruktion von Reisen.
+func befehlAuskunft(e einstellungen.Einstellungen, getenv func(string) string) error {
+	log := dienstLog("auskunft")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ch, err := verbindeMitWarten(ctx, e, getenv, log)
+	if err != nil {
+		return err
+	}
+	defer ch.Schliesse()
+	a := e.Auskunft
+	geo := rekonstruktion.NeueGeo(a.PhotonURL, a.PhotonParameter, e.Abruf.Nutzeragent, a.GeoZeitlimit.D())
+	ak, err := rekonstruktion.NeueAuskunft(a, rekonstruktion.CHQuelle{CH: ch}, geo, log)
+	if err != nil {
+		return err
+	}
+	gattungen, err := gattung.Lies(a.Gattungen)
+	if err != nil {
+		return err
+	}
+	if len(a.SperrLaender) > 0 {
+		sp, err := sperre.Neu(sperre.Optionen{Laender: a.SperrLaender, QuelleV4: a.SperrQuelleV4, QuelleV6: a.SperrQuelleV6, Auffrischen: a.SperrAuffrischen.D(),
+			Wiederholen: a.SperrWiederholen.D(), Zeitlimit: a.SperrZeitlimit.D(), MaxBytes: int64(a.SperrMaxMB) << 20, Ordner: a.SperrOrdner,
+			Ausnahmen: a.SperrAusnahmen, IPKopf: a.SperrIPKopf, Text: a.SperrText, Agent: e.Abruf.Nutzeragent}, dienstLog("sperre"))
+		if err != nil {
+			return err
+		}
+		ak.MitSperre(sp)
+		go sp.Lauf(ctx)
+		log.Info("Länder-Sperre aktiv", "laender", a.SperrLaender, "ausnahmen", len(a.SperrAusnahmen))
+	}
+	if st := e.Statistik; st.Aktiv {
+		z, err := baueZaehler(st, a.Zeitzone, ch)
+		if err != nil {
+			return err
+		}
+		ak.MitNutzung(z)
+		go z.Lauf(ctx)
+		go raeumeNutzungAuf(ctx, ch, st.Aufbewahrung, log)
+	}
+	if ed := e.Editor; ed.Aktiv {
+		lesepasswort := getenv("CLICKHOUSE_EDITOR_PASSWORT")
+		if lesepasswort == "" {
+			return fmt.Errorf("CLICKHOUSE_EDITOR_PASSWORT ist nicht gesetzt. Kennwort für den Leser %s in deploy/.env eintragen oder editor.aktiv = false setzen.", ed.ClickHouseBenutzer)
+		}
+		if err := ch.RichteLeserEin(ctx, e.ClickHouse.Datenbank, ed.ClickHouseBenutzer, lesepasswort, ed.MaxDauer.D(), ed.MaxSpeicher); err != nil {
+			return err
+		}
+		if err := ch.TeileAnkunftNachTagen(ctx, log); err != nil {
+			return err
+		}
+		leser, err := datenbank.VerbindeLeser(ctx, e.ClickHouse, ed.ClickHouseBenutzer, lesepasswort)
+		if err != nil {
+			return err
+		}
+		defer leser.Schliesse()
+		v, err := abfrage.LadeVerzeichnis(ed, gattungen)
+		if err != nil {
+			return err
+		}
+		dienst := abfrage.NeuerDienst(v, leser, ed)
+		dienst.MitStatistik(e.Statistik)
+		dienst.MitGleisen(a.KarteStreckenDatei, a.KarteGleisePruefen.D())
+		dienst.MitStrassen(a.KarteStrassenDatei, a.KarteGleisePruefen.D())
+		go dienst.LadeWege()
+		ak.MitRouten(dienst.Routen)
+		ak.MitStartseite(editor.StartHandler(ed))
+		var schreiber atomic.Pointer[rekonstruktion.Faktenschreiber]
+		ak.MitInternenRouten(rekonstruktion.FaktenNeuRoute(&schreiber, ed.NeuSchreibenMaxTage))
+		go func() {
+			// Grenzen im Hintergrund: der Abruf der Gemeinden dauert, die Auskunft antwortet schon
+			g := ladeGebiete(ctx, ed, e.Abruf.Nutzeragent, log)
+			if ctx.Err() == nil {
+				var kal *kalender.Kalender
+				if ed.FeiertageURL != "" {
+					kal = kalender.Neu(ed.FeiertageURL, ed.FerienURL, e.Abruf.Nutzeragent, ed.KalenderZeitlimit.D(), ed.KalenderPause.D())
+				}
+				fs := rekonstruktion.NeuerFaktenschreiber(ak, rekonstruktion.CHQuelle{CH: ch}, ed, g, kal)
+				fs.BeiLoeschen(dienst.VergissTag) // fakten-neu: feste Antworten des Zwischenspeichers verwerfen
+				schreiber.Store(fs)
+				fs.Lauf(ctx)
+			}
+		}()
+	}
+	l, err := net.Listen("tcp", a.Adresse)
+	if err != nil {
+		return fmt.Errorf("Die Auskunft kann %s nicht belegen: %w. auskunft.adresse ändern.", a.Adresse, err)
+	}
+	srv := &http.Server{Handler: ak.Handler(), ReadHeaderTimeout: e.Status.KopfFrist.D()}
+	go srv.Serve(l)
+	var oeff *http.Server
+	if a.OeffentlichAdresse != "" {
+		lo, err := net.Listen("tcp", a.OeffentlichAdresse)
+		if err != nil {
+			return fmt.Errorf("Die öffentlichen Seiten der Auskunft können %s nicht belegen: %w. auskunft.oeffentlich_adresse ändern oder leer lassen.", a.OeffentlichAdresse, err)
+		}
+		oeff = &http.Server{Handler: ak.OeffentlicherHandler(), ReadHeaderTimeout: e.Status.KopfFrist.D()}
+		go oeff.Serve(lo)
+		log.Info("Öffentliche Seiten laufen", "adresse", lo.Addr().String())
+	}
+	log.Info("Auskunft läuft", "adresse", l.Addr().String(), "fahrplan", a.FahrplanQuelle, "echtzeit", a.EchtzeitVorrang)
+	if w, err := stillstandswaechter(e, getenv, log, ch); err != nil {
+		return err
+	} else if w != nil {
+		go w.Lauf(ctx)
+	}
+	ak.Lauf(ctx)
+	abschalt, stop2 := context.WithTimeout(context.Background(), e.Status.Abschaltfrist.D())
+	defer stop2()
+	if oeff != nil {
+		oeff.Shutdown(abschalt)
+	}
+	return srv.Shutdown(abschalt)
+}
+
+// baueZaehler baut den Zähler der Nutzung aus [statistik]; die Muster sind beim Laden der Einstellungen geprüft.
+func baueZaehler(st einstellungen.Statistik, zeitzone string, ch *datenbank.ClickHouse) (*nutzung.Zaehler, error) {
+	zone, err := time.LoadLocation(zeitzone)
+	if err != nil {
+		return nil, fmt.Errorf("auskunft.zeitzone %q ist unbekannt: %w", zeitzone, err)
+	}
+	bots, err1 := regexp.Compile(st.Bots)
+	mobil, err2 := regexp.Compile(st.Mobil)
+	if err := errors.Join(err1, err2); err != nil {
+		return nil, fmt.Errorf("statistik.bots oder statistik.mobil ist kein gültiges Muster: %w", err)
+	}
+	return nutzung.Neu(nutzung.Optionen{Zone: zone, Takt: st.Takt.D(), IPKopf: st.IPKopf, Bots: bots, Mobil: mobil, DNT: st.DNT, Ereignisse: st.Ereignisse,
+		SchluesselMax: st.SchluesselMax, JeMinute: st.JeMinute, SchluesselJeTag: st.SchluesselJeTag, DauerStufen: dauerStufen(st.DauerStufen), OhneDauer: st.OhneDauer}, ch, dienstLog("nutzung")), nil
+}
+
+// dauerStufen wandelt die Sekundenwerte aus statistik.dauer_stufen in Zeitspannen.
+func dauerStufen(sek []int) []time.Duration {
+	d := make([]time.Duration, len(sek))
+	for i, s := range sek {
+		d[i] = time.Duration(s) * time.Second
+	}
+	return d
+}
+
+// raeumeNutzungAuf löscht beim Start und dann täglich die Summen, die älter sind als statistik.aufbewahrung_tage.
+func raeumeNutzungAuf(ctx context.Context, ch *datenbank.ClickHouse, tage int, log *slog.Logger) {
+	t := time.NewTicker(24 * time.Hour)
+	defer t.Stop()
+	for {
+		grenze := time.Now().UTC().AddDate(0, 0, -tage).Truncate(24 * time.Hour)
+		if err := ch.Loesche(ctx, "nutzung", "tag < ?", grenze); err != nil && ctx.Err() == nil {
+			log.Warn("Alte Nutzungszahlen nicht gelöscht; neuer Versuch morgen", "fehler", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// stillstandswaechter baut den Wächter für stille Quellen aus benachrichtigung.stillstand_*; inaktive Quellen
+// übergeht er. nil: keine Quelle zu beobachten.
+func stillstandswaechter(e einstellungen.Einstellungen, getenv func(string) string, log *slog.Logger, ch *datenbank.ClickHouse) (*rekonstruktion.Stillstandswaechter, error) {
+	b := e.Benachrichtigung
+	var quellen []string
+	for _, q := range b.StillstandQuellen {
+		if e.Quellen[q].Aktiv {
+			quellen = append(quellen, q)
+		}
+	}
+	if len(quellen) == 0 {
+		return nil, nil
+	}
+	melder, err := status.BaueMelder(b, getenv, &http.Client{Timeout: e.Abruf.Zeitlimit.D()})
+	if err != nil {
+		return nil, err
+	}
+	zone, err := time.LoadLocation(e.Auskunft.Zeitzone)
+	if err != nil {
+		return nil, fmt.Errorf("auskunft.zeitzone %q ist unbekannt: %w", e.Auskunft.Zeitzone, err)
+	}
+	jeQuelle := map[string]time.Duration{}
+	for q, d := range b.StillstandNachJeQuelle {
+		jeQuelle[q] = d.D()
+	}
+	return &rekonstruktion.Stillstandswaechter{Quellen: quellen, Nach: b.StillstandNach.D(), NachJeQuelle: jeQuelle, Abstand: b.StillstandPruefabstand.D(),
+		Rueckschau: b.StillstandRueckschau.D(), Zone: zone, Q: rekonstruktion.CHQuelle{CH: ch}, Melder: melder, Log: log}, nil
+}
+
+// befehlMelde schickt eine Meldung an benachrichtigung.ziele; der Wächter auf dem Server nutzt sie für Neustartschleifen, Speichermangel
+// und Container mit altem Stand.
+func befehlMelde(e einstellungen.Einstellungen, getenv func(string) string, titel, text string, dringend bool, aus io.Writer) error {
+	b := e.Benachrichtigung
+	if len(b.Ziele) == 0 {
+		return fmt.Errorf("benachrichtigung.ziele ist leer. Ein Ziel eintragen, etwa [\"mail:betrieb@example.org\"] mit smtp_server und smtp_absender.")
+	}
+	if strings.TrimSpace(titel) == "" || strings.TrimSpace(text) == "" {
+		return fmt.Errorf("-titel und -text fehlen. Beides angeben, etwa -titel \"fahrtenschreiber: Dienst startet neu\" -text \"verarbeiter wurde 5-mal neu gestartet\".")
+	}
+	melder, err := status.BaueMelder(b, getenv, &http.Client{Timeout: e.Abruf.Zeitlimit.D()})
+	if err != nil {
+		return err
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 2*e.Abruf.Zeitlimit.D())
+	defer stop()
+	if err := melder.Melde(ctx, titel, text, dringend); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(aus, "Meldung verschickt an %s.\n", strings.Join(b.Ziele, ", "))
+	return err
+}
+
+// befehlMeldetest schickt eine Testmeldung an benachrichtigung.ziele, wie sie Sammler und Auskunft verschicken.
+func befehlMeldetest(e einstellungen.Einstellungen, getenv func(string) string, aus io.Writer) error {
+	b := e.Benachrichtigung
+	if len(b.Ziele) == 0 {
+		return fmt.Errorf("benachrichtigung.ziele ist leer. Ein Ziel eintragen, etwa [\"mail:betrieb@example.org\"] mit smtp_server und smtp_absender.")
+	}
+	melder, err := status.BaueMelder(b, getenv, &http.Client{Timeout: e.Abruf.Zeitlimit.D()})
+	if err != nil {
+		return err
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 2*e.Abruf.Zeitlimit.D())
+	defer stop()
+	text := fmt.Sprintf("Testmeldung von %s (%s). So kommen Warnungen an: stille Quellen aus der Auskunft, Lücken im Abruf und Speicherstand aus dem Sammler.", e.Editor.AnsichtName, time.Now().UTC().Format("02.01.2006 15:04 UTC"))
+	if err := melder.Melde(ctx, "fahrtenschreiber: Testmeldung", text, false); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(aus, "Testmeldung verschickt an %s.\n", strings.Join(b.Ziele, ", "))
+	return err
+}
+
+// befehlReise fragt den Dienst auskunft und gibt die Antwort als Text oder JSON aus.
+func befehlReise(e einstellungen.Einstellungen, von, nach, ab string, alsJSON bool, dienst string, aus io.Writer) error {
+	if von == "" || nach == "" || ab == "" {
+		return fmt.Errorf("-von, -nach und -ab angeben, etwa: reise -von \"Kassel Hbf\" -nach \"Göttingen\" -ab \"2026-10-06 08:00\".")
+	}
+	if dienst == "" {
+		dienst = strings.Replace(e.Auskunft.Adresse, "0.0.0.0", "127.0.0.1", 1)
+	}
+	if !strings.Contains(dienst, "://") {
+		dienst = "http://" + dienst
+	}
+	q := url.Values{"von": {von}, "nach": {nach}, "ab": {ab}}
+	c := &http.Client{Timeout: 10 * e.Auskunft.GeoZeitlimit.D()}
+	resp, err := c.Get(dienst + "/reise?" + q.Encode())
+	if err != nil {
+		return fmt.Errorf("Der Dienst auskunft unter %s ist nicht erreichbar: %v. Läuft der Container auskunft? Sonst -dienst angeben.", dienst, err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return fmt.Errorf("Antwort des Dienstes auskunft ist unvollständig: %w. Erneut versuchen.", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		var f struct{ Fehler string }
+		if json.Unmarshal(b, &f) == nil && f.Fehler != "" {
+			return fmt.Errorf("%s", f.Fehler)
+		}
+		return fmt.Errorf("Der Dienst auskunft antwortet mit Status %d. Log des Dienstes prüfen.", resp.StatusCode)
+	}
+	if alsJSON {
+		_, err := aus.Write(b)
+		return err
+	}
+	var ant rekonstruktion.Antwort
+	if err := json.Unmarshal(b, &ant); err != nil {
+		return fmt.Errorf("Antwort des Dienstes auskunft ist nicht lesbar: %w", err)
+	}
+	_, err = io.WriteString(aus, rekonstruktion.Text(&ant))
+	return err
+}
+
+// ladeGebiete holt Landesgrenzen, Gemeinden und Kreise, je bis zu editor.grenzen_versuche Mal. Was fehlt,
+// bleibt in der Faktentabelle „unbekannt“.
+func ladeGebiete(ctx context.Context, ed einstellungen.Editor, nutzeragent string, log *slog.Logger) *grenzen.Gebiete {
+	hole := func(was, url string, f grenzen.Felder) *grenzen.Grenzen {
+		if url == "" {
+			return nil
+		}
+		for versuch := 1; ; versuch++ {
+			beginn := time.Now()
+			g, err := grenzen.LadeMit(ctx, url, nutzeragent, ed.GrenzenZeitlimit.D(), f)
+			if err == nil {
+				log.Info(was+" geladen", "adresse", url, "flaechen", len(g.Alle()), "sekunden", int(time.Since(beginn).Seconds()))
+				return g
+			}
+			if versuch >= ed.GrenzenVersuche || ctx.Err() != nil {
+				log.Warn(was+" nicht geladen; die Faktentabelle trägt dafür „unbekannt“ ein. Adresse in den Einstellungen prüfen, die Auskunft lädt beim nächsten Start neu",
+					"fehler", err, "versuche", versuch)
+				return nil
+			}
+			log.Warn(was+" nicht geladen; neuer Versuch nach editor.grenzen_pause", "fehler", err, "versuch", versuch)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(ed.GrenzenPause.D()):
+			}
+		}
+	}
+	laender := hole("Landesgrenzen", ed.GrenzenURL, grenzen.Felder{Name: []string{"GEN", "gen", "name", "NAME"}})
+	gemeinden := hole("Gemeinden", ed.GemeindenURL, grenzen.Felder{Name: []string{"gen", "GEN"}, Schluessel: []string{"ags", "AGS"}})
+	var kreise *grenzen.Grenzen
+	if gemeinden != nil {
+		kreise = hole("Kreise", ed.KreiseURL, grenzen.Felder{Name: []string{"gen", "GEN"}, Schluessel: []string{"ags", "AGS"}, Zusatz: []string{"bez"}})
+	}
+	return grenzen.NeueGebiete(laender, gemeinden, kreise, "unbekannt")
+}
+
+// befehlFaktenNeu merkt Tage zum Neuschreiben der Faktentabelle beim Dienst auskunft vor.
+func befehlFaktenNeu(e einstellungen.Einstellungen, von, bis, dienst string, aus io.Writer) error {
+	if von == "" {
+		return fmt.Errorf("-von fehlt. Ersten Tag angeben, etwa: fakten-neu -von 2026-10-06 -bis 2026-10-07.")
+	}
+	if dienst == "" {
+		dienst = strings.Replace(e.Auskunft.Adresse, "0.0.0.0", "127.0.0.1", 1)
+	}
+	if !strings.Contains(dienst, "://") {
+		dienst = "http://" + dienst
+	}
+	q := url.Values{"von": {von}}
+	if bis != "" {
+		q.Set("bis", bis)
+	}
+	c := &http.Client{Timeout: e.Auskunft.GeoZeitlimit.D()}
+	resp, err := c.Post(dienst+"/fakten/neu?"+q.Encode(), "", nil)
+	if err != nil {
+		return fmt.Errorf("Der Dienst auskunft unter %s ist nicht erreichbar: %v. Läuft der Container auskunft? Sonst -dienst angeben.", dienst, err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("Antwort des Dienstes auskunft ist unvollständig: %w. Erneut versuchen.", err)
+	}
+	if resp.StatusCode != http.StatusAccepted {
+		var f struct{ Fehler string }
+		if json.Unmarshal(b, &f) == nil && f.Fehler != "" {
+			return fmt.Errorf("%s", f.Fehler)
+		}
+		return fmt.Errorf("Der Dienst auskunft antwortet mit Status %d. Log des Dienstes prüfen.", resp.StatusCode)
+	}
+	var a rekonstruktion.FaktenNeuAntwort
+	if err := json.Unmarshal(b, &a); err != nil {
+		return fmt.Errorf("Antwort des Dienstes auskunft ist nicht lesbar: %w", err)
+	}
+	_, err = fmt.Fprintf(aus, "Vorgemerkt: %s. Die nächste Runde des Faktenschreibers löscht die Tage, die folgenden schreiben sie neu (Log der Auskunft: „Faktentabelle geschrieben“, je Runde höchstens editor.nachholen_je_runde nicht geladene Tage).\n", strings.Join(a.Tage, ", "))
+	return err
+}

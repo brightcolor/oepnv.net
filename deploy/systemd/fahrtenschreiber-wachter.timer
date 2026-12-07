@@ -1,0 +1,10 @@
+[Unit]
+Description=Fahrtenschreiber-Wächter regelmäßig starten
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=@INTERVALL@
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,380 @@
+package abfrage
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/brightcolor/oepnv.net/internal/einstellungen"
+)
+
+// Leser führt Abfragen aus (nur lesender ClickHouse-Benutzer oder eine Fälschung in Tests).
+type Leser interface {
+	Zeilen(ctx context.Context, sql string, werte ...any) (driver.Rows, error)
+}
+
+// Zelle ist eine Zeile der Antwort: Stufen der Dimensionen und Kennzahl.
+type Zelle struct {
+	Stufen      []string `json:"stufen"`
+	Wert        *float64 `json:"wert"`
+	Halte       uint64   `json:"halte"`
+	MitEchtzeit uint64   `json:"mit_echtzeit"`
+	WenigDaten  bool     `json:"wenig_daten"`
+}
+
+// Antwort ist das Ergebnis einer Frage.
+type Antwort struct {
+	Frage       Frage        `json:"frage"`
+	Kennzahl    *Kennzahl    `json:"kennzahl"`
+	Dimensionen []*Dimension `json:"dimensionen"`
+	Zellen      []Zelle      `json:"zellen"`
+	Gesamt      *Zelle       `json:"gesamt"`
+	Kernsatz    string       `json:"kernsatz"`
+	Hinweise    []string     `json:"hinweise"`
+	SQL         string       `json:"sql"`
+	Von         string       `json:"von"`
+	Bis         string       `json:"bis"`
+	ToleranzMin int          `json:"toleranz_min"`
+	Gekappt     bool         `json:"gekappt"`
+}
+
+// Wert ist ein Vorschlag für eine Auswahl.
+type Wert struct {
+	Wert    string `json:"wert"`
+	Halte   uint64 `json:"halte"`
+	Zusatz  string `json:"zusatz,omitempty"`
+	Treffer string `json:"treffer,omitempty"` // passende Halte, wenn der Wert über einen Halt gefunden wurde
+}
+
+// WerteFrage fragt Vorschläge für eine Dimension; Zeitraum und Bedingungen der Frage schränken sie ein.
+type WerteFrage struct {
+	Dimension string `json:"dimension"`
+	Suche     string `json:"suche"`
+	Frage     Frage  `json:"frage"`
+}
+
+// ErrBelegt meldet, dass schon editor.gleichzeitig Abfragen laufen.
+var ErrBelegt = &Fehler{Text: "Gerade laufen zu viele Abfragen. Kurz warten und erneut versuchen.", Art: "belegt"}
+
+// Dienst beantwortet Fragen mit Grenzen je Abfrage und einem Zwischenspeicher.
+type Dienst struct {
+	v          *Verzeichnis
+	l          Leser
+	e          einstellungen.Editor
+	statistik  einstellungen.Statistik // Auswertung der Nutzung (MitStatistik)
+	jetzt      func() time.Time
+	platz      chan struct{}
+	teilBilder teilSpeicher // Vorschaubilder der Teilen-Links
+	mu         sync.Mutex
+	allgemein  map[string]gemerkt // Antworten von Frage, /erkunden und /muster
+	belegt     int                // Größe aller Antworten in allgemein als JSON
+	fertig     map[string]bool    // feste Tage (ankunft_lauf), siehe istFest
+	fertigBis  time.Time          // bis dahin gilt fertig, danach neu lesen
+	u          *Ursachen
+	gleis      *gleisWege // Wege auf den Gleisen für die Karte (MitGleisen), nil: ohne Streckendatei
+	strasse    *gleisWege // Wege der Busse auf Straßen (MitStrassen), nil: ohne Datei
+}
+
+func NeuerDienst(v *Verzeichnis, l Leser, e einstellungen.Editor) *Dienst {
+	return &Dienst{v: v, l: l, e: e, statistik: einstellungen.Vorgaben().Statistik, jetzt: time.Now, platz: make(chan struct{}, e.Gleichzeitig), allgemein: map[string]gemerkt{}, u: ursachenKatalog}
+}
+
+func (d *Dienst) belege() error {
+	select {
+	case d.platz <- struct{}{}:
+		return nil
+	default:
+		return ErrBelegt
+	}
+}
+
+func (d *Dienst) frei() { <-d.platz }
+
+// grenzen setzt Zeit- und Speichergrenze je Abfrage (der Benutzer editor erlaubt höchstens diese Werte).
+func (d *Dienst) grenzen(ctx context.Context) context.Context {
+	return clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
+		"max_execution_time": int(d.e.MaxDauer.D().Seconds()),
+		"max_memory_usage":   d.e.MaxSpeicher,
+	}))
+}
+
+// uebersetze macht aus Fehlern der Datenbank verständliche Meldungen.
+func uebersetze(err error) error {
+	var fe *Fehler
+	if errors.As(err, &fe) {
+		return err
+	}
+	var ex *clickhouse.Exception
+	if errors.As(err, &ex) && (ex.Code == 159 || ex.Code == 241 || ex.Code == 396 || ex.Code == 158) {
+		return &Fehler{Text: "Die Abfrage war zu groß für die Grenzen des Editors. Zeitraum verkleinern oder eine Bedingung setzen.", Art: "grenze"}
+	}
+	return &Fehler{Text: "Die Datenbank hat die Abfrage nicht beantwortet. Später erneut versuchen; besteht das Problem weiter, das Log des Dienstes auskunft prüfen.", Art: "datenbank"}
+}
+
+// Frage beantwortet eine Frage; gleiche Fragen kommen aus dem Zwischenspeicher (siehe inSpeicher).
+func (d *Dienst) Frage(ctx context.Context, f Frage) (*Antwort, error) {
+	schluessel, _ := json.Marshal(f)
+	if a, ok := d.ausSpeicher("frage|" + string(schluessel)).(*Antwort); ok {
+		return a, nil
+	}
+	g, err := d.v.Baue(f, d.e, d.jetzt())
+	if err != nil {
+		return nil, err
+	}
+	if err := d.belege(); err != nil {
+		return nil, err
+	}
+	defer d.frei()
+	rows, err := d.l.Zeilen(d.grenzen(ctx), g.SQL, g.Parameter...)
+	if err != nil {
+		return nil, uebersetze(err)
+	}
+	defer rows.Close()
+	a := &Antwort{Frage: f, Kennzahl: g.Kennzahl, Dimensionen: g.Dimensionen, SQL: g.SQL, Von: g.Von.Format("2006-01-02"),
+		Bis: g.Bis.Format("2006-01-02"), ToleranzMin: g.ToleranzMin, Zellen: []Zelle{}}
+	lies := func(scan func(...any) error) (Zelle, error) {
+		stufen := make([]string, len(g.Dimensionen))
+		ziel := make([]any, 0, len(stufen)+3)
+		for i := range stufen {
+			ziel = append(ziel, &stufen[i])
+		}
+		var z Zelle
+		ziel = append(ziel, &z.Wert, &z.Halte, &z.MitEchtzeit)
+		if err := scan(ziel...); err != nil {
+			return z, err
+		}
+		z.Stufen = stufen
+		if z.Wert != nil && (math.IsNaN(*z.Wert) || math.IsInf(*z.Wert, 0)) { // etwa Quantil ohne Werte
+			z.Wert = nil
+		}
+		z.WenigDaten = z.MitEchtzeit < uint64(d.e.Mindestfahrten)
+		return z, nil
+	}
+	for rows.Next() {
+		z, err := lies(rows.Scan)
+		if err != nil {
+			return nil, uebersetze(err)
+		}
+		a.Zellen = append(a.Zellen, z)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, uebersetze(err)
+	}
+	switch {
+	case len(g.Dimensionen) == 0 && len(a.Zellen) == 1:
+		a.Gesamt, a.Zellen = &a.Zellen[0], []Zelle{}
+	case len(g.Dimensionen) > 0:
+		if z, err := lies(rows.Totals); err == nil {
+			a.Gesamt = &z
+		}
+	}
+	a.Gekappt = len(a.Zellen) >= d.e.MaxZeilen
+	a.Kernsatz, a.Hinweise = kernsatz(a, g, d.e)
+	d.inSpeicher("frage|"+string(schluessel), a, a.Bis)
+	return a, nil
+}
+
+func zahl(x float64) string { return strings.ReplaceAll(strconv.FormatFloat(x, 'f', -1, 64), ".", ",") }
+
+func tausender(n uint64) string {
+	s := strconv.FormatUint(n, 10)
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "." + s[i:]
+	}
+	return s
+}
+
+// kernsatz fasst die Antwort in einem Satz zusammen; Zellen mit wenig Daten zählen nicht.
+func kernsatz(a *Antwort, g *Gebaut, e einstellungen.Editor) (string, []string) {
+	var hinweise []string
+	if a.Gesamt == nil || a.Gesamt.Halte == 0 {
+		return "Für diese Frage gibt es im Zeitraum keine Halte.", []string{"Bedingungen prüfen, etwa die Schreibweise von Bahnhof oder Linie (Vorschläge erscheinen beim Tippen), oder den Zeitraum ändern; der Datenstand steht oben auf der Seite."}
+	}
+	if a.Gesamt.Wert == nil {
+		return fmt.Sprintf("Für diese Frage gibt es %s Halte, aber keine davon mit Echtzeit.", tausender(a.Gesamt.Halte)), []string{"Die Kennzahl braucht Echtzeit. Den Anteil zeigt die Kennzahl „Anteil mit Echtzeit“."}
+	}
+	satz := strings.NewReplacer("{wert}", zahl(*a.Gesamt.Wert), "{toleranz}", strconv.Itoa(g.ToleranzMin)).Replace(g.Kennzahl.Satz)
+	zeitraum := fmt.Sprintf("vom %s bis %s", g.Von.Format("02.01.2006"), g.Bis.Format("02.01.2006"))
+	if g.Von.Equal(g.Bis) {
+		zeitraum = "am " + g.Von.Format("02.01.2006")
+	}
+	satz = strings.ToUpper(satz[:1]) + satz[1:] + fmt.Sprintf(" (%s Halte %s).", tausender(a.Gesamt.Halte), zeitraum)
+	if len(a.Zellen) > 1 {
+		var best, schlecht *Zelle
+		wenig := 0
+		for i := range a.Zellen {
+			z := &a.Zellen[i]
+			if z.WenigDaten || z.Wert == nil {
+				wenig++
+				continue
+			}
+			if best == nil || (*z.Wert > *best.Wert) == g.Kennzahl.HoeherBesser && *z.Wert != *best.Wert {
+				best = z
+			}
+			if schlecht == nil || (*z.Wert < *schlecht.Wert) == g.Kennzahl.HoeherBesser && *z.Wert != *schlecht.Wert {
+				schlecht = z
+			}
+		}
+		if best != nil && schlecht != nil && best != schlecht {
+			satz += fmt.Sprintf(" Am besten: %s (%s %s), am schlechtesten: %s (%s %s).",
+				strings.Join(best.Stufen, " · "), zahl(*best.Wert), g.Kennzahl.Einheit, strings.Join(schlecht.Stufen, " · "), zahl(*schlecht.Wert), g.Kennzahl.Einheit)
+		}
+		if wenig > 0 {
+			if wenig == 1 {
+				hinweise = append(hinweise, fmt.Sprintf("1 Zelle hat weniger als %d Halte mit Echtzeit; sie ist schraffiert und fließt nicht in den Satz ein.", e.Mindestfahrten))
+			} else {
+				hinweise = append(hinweise, fmt.Sprintf("%d Zellen haben weniger als %d Halte mit Echtzeit; sie sind schraffiert und fließen nicht in den Satz ein.", wenig, e.Mindestfahrten))
+			}
+		}
+	}
+	if a.Gesamt.MitEchtzeit*10 < a.Gesamt.Halte*8 {
+		hinweise = append(hinweise, fmt.Sprintf("Nur %d %% der Halte hatten Echtzeit; die Zahlen beschreiben diesen Teil.", a.Gesamt.MitEchtzeit*100/a.Gesamt.Halte))
+	}
+	if a.Gekappt {
+		hinweise = append(hinweise, fmt.Sprintf("Die Antwort zeigt die ersten %d Zeilen. Eine Bedingung setzen, um den Rest zu sehen.", e.MaxZeilen))
+	}
+	return satz, hinweise
+}
+
+// Werte liefert Vorschläge für eine Dimension, die meistbefahrenen zuerst. Zeitraum und Bedingungen der Frage
+// gelten mit: Ist eine Linie gewählt, erscheinen nur ihre Bahnhöfe.
+func (d *Dienst) Werte(ctx context.Context, wf WerteFrage) ([]Wert, error) {
+	dim, ok := d.v.Dimension(wf.Dimension)
+	if !ok {
+		return nil, eingabe("Die Dimension %q gibt es nicht.", wf.Dimension)
+	}
+	s, err := d.neueSuche(dim, wf.Suche)
+	if err != nil {
+		return nil, err
+	}
+	kz := d.v.kuerzelTreffer(dim.Schluessel, wf.Suche) // Wert → Kürzel, das ihn meint (editor.such_kuerzel)
+	if dim.Werte == "stufen" {
+		w := []Wert{}
+		for _, st := range dim.Stufen {
+			if k, ok := kz[st]; ok {
+				w = append(w, Wert{Wert: st, Zusatz: k})
+			} else if s.imNamen(st) {
+				w = append(w, Wert{Wert: st})
+			}
+		}
+		return w, nil
+	}
+	wo, par, _, _, err := d.v.bedingungen(wf.Frage, d.e, d.jetzt())
+	if err != nil {
+		return nil, err
+	}
+	if err := d.belegeWartend(ctx); err != nil {
+		return nil, err
+	}
+	defer d.frei()
+	// erst die Werte, dann der Zusatz nur für die gezeigten: über alle Werte (Bahnhöfe: rund 500.000) sprengt er die Grenzen.
+	// Gelesen wird die kleinste Tabelle mit allen nötigen Spalten: ankunft_bahnhof hat je Tag rund 12-mal weniger Zeilen
+	// als ankunft und liefert dieselbe Zahl der Halte (11.10.2026: Suche beim Tippen 0,2 s, über 30 Tage bis 3,3 s).
+	filterSpalten, mitFiltern := d.spaltenDerFilter(wf.Frage.Filter)
+	tab, ortTab, zusatzTab := rohTabelle, rohTabelle, rohTabelle
+	if mitFiltern && len(dim.Spalten) > 0 {
+		basis := append(slices.Clone(filterSpalten), dim.Spalten...)
+		tab = d.tabelleMitSpalten(append(slices.Clone(basis), s.dim.SucheAuch...)...)
+		if s.dim.SucheZeigen != "" {
+			ortTab = d.tabelleMitSpalten(append(append(slices.Clone(basis), s.dim.SucheAuch...), s.dim.SucheZeigen)...)
+		}
+		if len(dim.ZusatzSpalten) > 0 {
+			zusatzTab = d.tabelleMitSpalten(append(slices.Clone(basis), dim.ZusatzSpalten...)...)
+		}
+	}
+	bed, spar := s.bedingung(wo, tab.name)
+	reihe := s.reihenfolge("n DESC", "w") // bei Gleichstand nach Namen: jede Abfrage gleich
+	if len(kz) > 0 {                      // die Werte eines Kürzels gelten als Treffer und stehen vorn
+		bed, reihe = "("+bed+") OR w IN (@kuerzel_werte)", "w IN (@kuerzel_werte) DESC, "+reihe
+		spar = append(spar, clickhouse.Named("kuerzel_werte", slices.Sorted(maps.Keys(kz))))
+	}
+	sql := "SELECT toString(" + dim.Ausdruck + ") AS w, " + tab.halte + " AS n FROM " + tab.name + " WHERE " + strings.Join(wo, " AND ") +
+		" GROUP BY w HAVING " + bed + " ORDER BY " + reihe + " LIMIT @grenze"
+	frage := par
+	par = append(append(slices.Clone(par), spar...), clickhouse.Named("grenze", d.e.MaxVorschlaege))
+	ctx = d.grenzen(ctx)
+	rows, err := d.l.Zeilen(ctx, sql, par...)
+	if err != nil {
+		return nil, uebersetze(err)
+	}
+	defer rows.Close()
+	w := []Wert{}
+	for rows.Next() {
+		var x Wert
+		if err := rows.Scan(&x.Wert, &x.Halte); err != nil {
+			return nil, uebersetze(err)
+		}
+		w = append(w, x)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, uebersetze(err)
+	}
+	werte := make([]string, len(w))
+	for i, x := range w {
+		werte[i] = x.Wert
+	}
+	orte, err := d.orte(ctx, s, wo, frage, werte, ortTab)
+	if err != nil {
+		return nil, err
+	}
+	zusatz, err := d.zusatzFuer(ctx, dim, wo, frage, werte, zusatzTab)
+	if err != nil {
+		return nil, err
+	}
+	for i := range w {
+		w[i].Treffer, w[i].Zusatz = orte[w[i].Wert], zusatz[w[i].Wert]
+		if k, ok := kz[w[i].Wert]; ok && w[i].Zusatz == "" {
+			w[i].Zusatz = k
+		}
+	}
+	return w, nil
+}
+
+// zusatzFuer berechnet den Zusatz der Dimension (etwa Bundesland und Richtungen) für die gezeigten Werte.
+func (d *Dienst) zusatzFuer(ctx context.Context, dim *Dimension, wo []string, par []any, werte []string, tab tabelle) (map[string]string, error) {
+	if dim.Zusatz == "" || len(werte) == 0 {
+		return nil, nil
+	}
+	rows, err := d.l.Zeilen(ctx, "SELECT toString("+dim.Ausdruck+") AS w, "+dim.Zusatz+" AS z FROM "+tab.name+" WHERE "+strings.Join(wo, " AND ")+
+		" AND toString("+dim.Ausdruck+") IN (@gezeigt) GROUP BY w", append(slices.Clone(par), clickhouse.Named("gezeigt", werte))...)
+	if err != nil {
+		return nil, uebersetze(err)
+	}
+	defer rows.Close()
+	aus := map[string]string{}
+	for rows.Next() {
+		var w, z string
+		if err := rows.Scan(&w, &z); err != nil {
+			return nil, uebersetze(err)
+		}
+		aus[w] = z
+	}
+	return aus, rows.Err()
+}
+
+// Datenstand liefert den ersten und letzten Betriebstag in der Faktentabelle.
+func (d *Dienst) Datenstand(ctx context.Context) (string, string, error) {
+	rows, err := d.l.Zeilen(d.grenzen(ctx), "SELECT if(count() = 0, '', toString(min(tag))), if(count() = 0, '', toString(max(tag))) FROM ankunft_lauf WHERE zeilen > 0")
+	if err != nil {
+		return "", "", uebersetze(err)
+	}
+	defer rows.Close()
+	var von, bis string
+	if rows.Next() {
+		if err := rows.Scan(&von, &bis); err != nil {
+			return "", "", uebersetze(err)
+		}
+	}
+	return von, bis, rows.Err()
+}

@@ -1,0 +1,565 @@
+package verarbeitung
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/brightcolor/oepnv.net/internal/datenbank"
+	"github.com/brightcolor/oepnv.net/internal/einstellungen"
+	"github.com/brightcolor/oepnv.net/internal/rohspeicher"
+)
+
+// versionsQuelle liefert bekannte GTFS-Versionen (ClickHouse, Speicher).
+type versionsQuelle interface {
+	GTFSVersionen(ctx context.Context) ([]string, error)
+}
+
+// inhaltsQuelle liefert die gespeicherten Fahrtinhalte einer GTFS-Quelle (ClickHouse, Speicher).
+type inhaltsQuelle interface {
+	GTFSInhalte(ctx context.Context, quelle string) (map[uint64]struct{}, error)
+}
+
+// QuellenStand beschreibt den Fortschritt einer Quelle für Statusseite und Metriken.
+type QuellenStand struct {
+	Tag         string
+	Datensatz   uint64
+	LetzteZeit  time.Time // Zeit des zuletzt verarbeiteten Datensatzes
+	Datensaetze uint64
+	Quarantaene uint64
+	Fehler      string
+}
+
+// Verarbeiter liest die Rohdaten aller Quellen und schreibt Zeilen ins Ziel.
+type Verarbeiter struct {
+	e    einstellungen.Einstellungen
+	ziel datenbank.Ziel
+	log  *slog.Logger
+	zone *time.Location
+	dek  *rohspeicher.Dekompressor
+
+	mu    sync.Mutex
+	stand map[string]*QuellenStand
+	gross chan struct{} // große Datensätze nacheinander
+}
+
+func Neu(e einstellungen.Einstellungen, ziel datenbank.Ziel, log *slog.Logger) (*Verarbeiter, error) {
+	zone, err := time.LoadLocation(e.Verarbeiter.Zeitzone)
+	if err != nil {
+		return nil, fmt.Errorf("verarbeiter.zeitzone %q ist unbekannt: %w", e.Verarbeiter.Zeitzone, err)
+	}
+	wb, err := rohspeicher.LadeWoerterbuecher(e.Rohspeicher.WoerterbuchPfad)
+	if err != nil {
+		return nil, err
+	}
+	dek, err := rohspeicher.NeuerDekompressor(wb)
+	if err != nil {
+		return nil, err
+	}
+	dek.MitAntwortFenster(e.Rohspeicher.AntwortFensterMiB)
+	return &Verarbeiter{e: e, ziel: ziel, log: log, zone: zone, dek: dek, stand: map[string]*QuellenStand{}, gross: make(chan struct{}, 1)}, nil
+}
+
+// Staende liefert eine Momentaufnahme des Fortschritts je Quelle.
+func (v *Verarbeiter) Staende() map[string]QuellenStand {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	k := make(map[string]QuellenStand, len(v.stand))
+	for n, s := range v.stand {
+		k[n] = *s
+	}
+	return k
+}
+
+func (v *Verarbeiter) quellenStand(q string) *QuellenStand {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	s := v.stand[q]
+	if s == nil {
+		s = &QuellenStand{}
+		v.stand[q] = s
+	}
+	return s
+}
+
+func (v *Verarbeiter) aendere(q string, f func(s *QuellenStand)) {
+	s := v.quellenStand(q)
+	v.mu.Lock()
+	f(s)
+	v.mu.Unlock()
+}
+
+// Quellen liefert alle Quellen aus den Einstellungen, für die es Rohdaten gibt.
+func (v *Verarbeiter) Quellen() []string {
+	var q []string
+	for _, n := range v.e.QuellenNamen() {
+		if info, err := os.Stat(filepath.Join(v.e.Rohspeicher.Pfad, n)); err == nil && info.IsDir() {
+			q = append(q, n)
+		}
+	}
+	return q
+}
+
+// Lauf verarbeitet alle Quellen nebeneinander, bis ctx endet. Neue Quellenverzeichnisse werden erkannt.
+func (v *Verarbeiter) Lauf(ctx context.Context) error {
+	var wg sync.WaitGroup
+	laufend := map[string]bool{}
+	for ctx.Err() == nil {
+		for _, q := range v.Quellen() {
+			if laufend[q] {
+				continue
+			}
+			laufend[q] = true
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				v.folge(ctx, q)
+			}()
+		}
+		t := time.NewTimer(v.e.Verarbeiter.Warten.D() * 12)
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+		t.Stop()
+	}
+	wg.Wait()
+	return nil
+}
+
+// folge verarbeitet eine Quelle laufend: Durchlauf bis zum Ende, warten, weiter.
+func (v *Verarbeiter) folge(ctx context.Context, q string) {
+	z := v.neuerZustand(q)
+	defer func() { z.schliesse() }()
+	for ctx.Err() == nil {
+		if err := v.durchlauf(ctx, z); err != nil && ctx.Err() == nil {
+			v.log.Error("Verarbeitung einer Quelle unterbrochen; sie beginnt nach der Wartezeit erneut ab dem gesicherten Stand", "quelle", q, "fehler", err)
+			v.aendere(q, func(s *QuellenStand) { s.Fehler = err.Error() })
+			z.schliesse()
+			z = v.neuerZustand(q) // ungesicherte Zeilen und Erkennungsstand verwerfen, neu aufwärmen
+		}
+		t := time.NewTimer(v.e.Verarbeiter.Warten.D())
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+		t.Stop()
+	}
+}
+
+// zustand hält, was eine Quelle zwischen Durchläufen braucht.
+type zustand struct {
+	quelle string
+	format string
+	parser Parser
+
+	tag       time.Time
+	nr        uint64 // verarbeitet bis einschließlich dieser Datensatznummer des Tages
+	gesichert uint64 // zuletzt im Ziel gesicherte Datensatznummer
+	geladen   bool   // Stand aus dem Ziel gelesen
+	leser     *rohspeicher.Leser
+	laeuft    bool // Sammler lief zuletzt (start ohne stop)
+	letzte    time.Time
+	buendel   *buendel
+	aufwaerm  map[string]gemerkt
+	aufwaermG int64 // Größe der gemerkten Antworten
+
+	grossGesperrt bool // Sperre für einen großen Datensatz gehalten
+	gross         bool // Quelle liefert große Datensätze (Einstellung oder einmal gesehen)
+}
+
+func (v *Verarbeiter) neuerZustand(q string) *zustand {
+	format := v.e.Quellen[q].Format
+	p := parserFuer(format)
+	return &zustand{quelle: q, format: format, parser: p, gross: v.e.Quellen[q].Gross, buendel: &buendel{ziel: v.ziel, max: v.e.Verarbeiter.Buendelgroesse, zeilen: datenbank.Zeilen{}}}
+}
+
+// parserFuer liefert einen frischen Parser für ein Format; nil bei leerem Format.
+func parserFuer(format string) Parser {
+	switch format {
+	case "gtfs":
+		return &GTFS{}
+	case "gtfs-rt":
+		return NeuGTFSRT()
+	case "iris":
+		return NeuIRIS()
+	case "gbfs":
+		return NeuGBFS()
+	case "autobahn":
+		return NeuAutobahn()
+	case "dwd-cap":
+		return NeuDWD()
+	case "siri-fm":
+		return NeuSIRIFM()
+	case "fasta":
+		return NeuFaSta()
+	case "netex":
+		return NeuNeTEx()
+	case "dokument":
+		return NeuDokument()
+	}
+	return nil
+}
+
+// Durchlauf verarbeitet eine Quelle bis zum aktuellen Ende ihrer Rohdaten (für Tests und Neuaufbau).
+func (v *Verarbeiter) Durchlauf(ctx context.Context, q string) error {
+	z := v.neuerZustand(q)
+	defer z.schliesse()
+	return v.durchlauf(ctx, z)
+}
+
+func (z *zustand) schliesse() {
+	if z.leser != nil {
+		z.leser.Schliesse()
+		z.leser = nil
+	}
+}
+
+func (v *Verarbeiter) durchlauf(ctx context.Context, z *zustand) error {
+	if !z.geladen {
+		if err := v.ladeStand(ctx, z); err != nil {
+			return err
+		}
+		if !z.geladen {
+			return nil // noch keine Segmente
+		}
+	}
+	for ctx.Err() == nil {
+		if z.leser == nil {
+			pfad := rohspeicher.SegmentPfad(v.e.Rohspeicher.Pfad, z.quelle, z.tag)
+			l, err := rohspeicher.OeffneSegment(pfad, v.dek)
+			if errors.Is(err, fs.ErrNotExist) {
+				if naechster, ok := v.naechsterTag(z.quelle, z.tag); ok {
+					z.tag, z.nr = naechster, 0
+					continue
+				}
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			l.VergesseNach(v.e.Rohspeicher.VollstandAbstand.D())
+			l.SetzeInhaltLesen(rohspeicher.InhaltLesen{ZipStufe: v.e.Rohspeicher.InhaltZipStufe, FensterMiB: v.e.Rohspeicher.InhaltFensterMiB, MaxKette: v.e.Rohspeicher.InhaltMaxKette})
+			switch {
+			case z.parser == nil:
+				l.NurKopf() // nur Betriebsereignisse
+			case v.e.Quellen[z.quelle].Intervall.D() >= v.e.Rohspeicher.VollstandAbstand.D():
+				l.OhneVerweise() // Sammler schreibt jede Antwort als Vollstand
+			}
+			z.leser = l
+		}
+		// große Datensätze nacheinander, schon vor dem Lesen
+		// Der Rahmen kann viel kleiner sein als der zusammengesetzte Datensatz (Teilstücke, zstd).
+		if g, err := z.leser.NaechsteGroesse(); err == nil && (int64(g) >= v.e.Verarbeiter.GrossAb || z.gross) && z.parser != nil {
+			select {
+			case v.gross <- struct{}{}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			z.grossGesperrt = true
+		}
+		d, teile, err := z.leser.NaechsterTeile()
+		gesperrt := z.grossGesperrt
+		z.grossGesperrt = false
+		if err != nil && gesperrt {
+			<-v.gross
+			gesperrt = false
+		}
+		switch {
+		case err == nil:
+			groesse := teileGroesse(teile)
+			if !z.gross && groesse >= v.e.Verarbeiter.GrossAb {
+				z.gross = true
+				v.log.Info("Quelle liefert große Datensätze; sie werden ab jetzt einzeln verarbeitet", "quelle", z.quelle, "groesse", groesse)
+			}
+			nummer := z.leser.Nummer()
+			if nummer <= z.nr {
+				v.ueberspringe(z, d, teile) // ohne Zusammensetzen: nur der letzte je Strom wird gebraucht
+				if gesperrt {
+					<-v.gross
+				}
+				continue
+			}
+			if teile != nil {
+				d.Inhalt = rohspeicher.Verbinde(teile)
+			}
+			teile = nil
+			err := v.verarbeite(ctx, z, d, nummer)
+			if gesperrt {
+				d = rohspeicher.Datensatz{}
+				<-v.gross
+				gesperrt = false
+			}
+			if err != nil {
+				return err
+			}
+			z.nr = nummer
+			if z.buendel.faellig(v.e.Verarbeiter.BuendelAbstand.D()) {
+				if err := v.sichere(ctx, z); err != nil {
+					return err
+				}
+			}
+		case errors.Is(err, io.EOF) || errors.Is(err, rohspeicher.ErrAbgeschnitten):
+			v.waerme(z) // gemerkte Antworten gleich freigeben, auch wenn lange nichts Neues kommt
+			if err := v.sichere(ctx, z); err != nil {
+				return err
+			}
+			z.leser.Fortsetzen()
+			if naechster, ok := v.naechsterTag(z.quelle, z.tag); ok && errors.Is(err, io.EOF) {
+				// Der Sammler schreibt nur vorwärts: ein späteres Segment heißt, dieses ist fertig,
+				// sobald hinter dem letzten Datensatz nichts mehr steht.
+				if rest, e2 := z.leser.Rest(); e2 == nil && rest == 0 {
+					z.leser.Schliesse()
+					z.leser, z.tag, z.nr, z.gesichert = nil, naechster, 0, 0
+					z.aufwaerm = nil
+					continue
+				}
+				continue
+			}
+			return nil
+		default:
+			// beschädigter Datensatz: in die Quarantäne, weiterlesen
+			nummer := z.leser.Nummer()
+			if err := v.quarantaene(z, nummer, rohspeicher.Datensatz{}, err); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+func (v *Verarbeiter) ladeStand(ctx context.Context, z *zustand) error {
+	tag, nr, ok, err := v.ziel.Stand(ctx, z.quelle)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		erster, gefunden := v.naechsterTag(z.quelle, time.Time{})
+		if !gefunden {
+			return nil
+		}
+		tag, nr = erster, 0
+	}
+	if g, ok := z.parser.(*GTFS); ok {
+		if vq, ok := v.ziel.(versionsQuelle); ok {
+			bekannt, err := vq.GTFSVersionen(ctx)
+			if err != nil {
+				return err
+			}
+			g.Bekannt(bekannt)
+		}
+		if iq, ok := v.ziel.(inhaltsQuelle); ok {
+			g.Inhalte = func(quelle string) map[uint64]struct{} {
+				b, err := iq.GTFSInhalte(ctx, quelle)
+				if err != nil {
+					v.log.Warn("Gespeicherte Fahrtinhalte nicht gelesen; alle Inhalte des Fahrplans werden geschrieben", "quelle", quelle, "fehler", err)
+				}
+				return b
+			}
+		}
+	}
+	z.tag, z.nr, z.gesichert, z.geladen = tag.UTC(), nr, nr, true
+	v.aendere(z.quelle, func(s *QuellenStand) { s.Tag, s.Datensatz = z.tag.Format(time.DateOnly), nr })
+	return nil
+}
+
+// naechsterTag liefert den ersten Segmenttag nach tag (oder den ersten überhaupt bei Nullzeit).
+func (v *Verarbeiter) naechsterTag(q string, tag time.Time) (time.Time, bool) {
+	pfade, _ := filepath.Glob(filepath.Join(v.e.Rohspeicher.Pfad, q, "*", "*.seg"))
+	var tage []string
+	for _, p := range pfade {
+		tage = append(tage, strings.TrimSuffix(filepath.Base(p), ".seg"))
+	}
+	sort.Strings(tage)
+	grenze := ""
+	if !tag.IsZero() {
+		grenze = tag.Format(time.DateOnly)
+	}
+	for _, t := range tage {
+		if t > grenze {
+			if d, err := time.Parse(time.DateOnly, t); err == nil {
+				return d, true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+// ueberspringe merkt sich bei bereits verarbeiteten Datensätzen, was für die Fortsetzung zählt.
+// gemerkt ist eine übersprungene Antwort fürs Aufwärmen, als Teile (noch nicht zusammengesetzt).
+type gemerkt struct {
+	d       rohspeicher.Datensatz
+	teile   [][]byte
+	groesse int64
+}
+
+func teileGroesse(teile [][]byte) int64 {
+	var n int64
+	for _, t := range teile {
+		n += int64(len(t))
+	}
+	return n
+}
+
+func (v *Verarbeiter) ueberspringe(z *zustand, d rohspeicher.Datensatz, teile [][]byte) {
+	z.letzte = d.Zeit
+	if d.Art == rohspeicher.ArtBetrieb {
+		switch d.Meta["ereignis"] {
+		case "start":
+			z.laeuft = true
+		case "stop":
+			z.laeuft = false
+		}
+	}
+	// Alle Formate außer GTFS erkennen Änderungen gegenüber der vorigen Antwort je Strom.
+	if d.Art == rohspeicher.ArtAntwort && z.parser != nil && z.format != "gtfs" {
+		if z.aufwaerm == nil {
+			z.aufwaerm = map[string]gemerkt{}
+		}
+		g := gemerkt{d: d, teile: teile, groesse: teileGroesse(teile)}
+		// Gemerktes einspielen, bevor der neue Datensatz den Puffer überschreitet. Ein einzelner großer
+		// Datensatz löst das nicht aus: von einem Strom zählt nur der letzte (NeTEx, 300 MB je Antwort).
+		// Je Strom bleibt die Reihenfolge erhalten, Neuere kommen erst nach diesem Schritt dazu.
+		z.aufwaermG -= z.aufwaerm[d.Strom].groesse
+		if z.aufwaermG > 0 && z.aufwaermG+g.groesse > v.e.Verarbeiter.AufwaermenPuffer {
+			v.waerme(z)
+			z.aufwaerm = map[string]gemerkt{}
+		}
+		z.aufwaerm[d.Strom] = g
+		z.aufwaermG += g.groesse
+	}
+}
+
+// waerme füttert die Änderungserkennung mit dem letzten Stand jedes Stroms, ohne zu schreiben.
+func (v *Verarbeiter) waerme(z *zustand) {
+	if z.aufwaerm == nil || z.parser == nil {
+		return
+	}
+	for _, g := range z.aufwaerm {
+		d := g.d
+		d.Inhalt = rohspeicher.Verbinde(g.teile)
+		z.parser.Verarbeite(Kontext{Quelle: z.quelle, Datensatz: d, Zone: v.zone, Verlaeufe: v.e.Quellen[z.quelle].Verlaeufe}, verwerfen{})
+	}
+	z.aufwaerm, z.aufwaermG = nil, 0
+}
+
+type verwerfen struct{}
+
+func (verwerfen) Fuege(string, ...any) error { return nil }
+
+func (v *Verarbeiter) verarbeite(ctx context.Context, z *zustand, d rohspeicher.Datensatz, nummer uint64) error {
+	v.waerme(z)
+	z.buendel.ctx = ctx
+	if d.Art == rohspeicher.ArtBetrieb {
+		ereignis := d.Meta["ereignis"]
+		if ereignis == "start" && z.laeuft && !z.letzte.IsZero() {
+			if err := z.buendel.Fuege("betriebsereignis", z.quelle, z.letzte, "ausfall", "ohne_stop", "Sammler endete ohne Stopp-Datensatz (Absturz oder harter Neustart)."); err != nil {
+				return err
+			}
+		}
+		switch ereignis {
+		case "start":
+			z.laeuft = true
+		case "stop":
+			z.laeuft = false
+		}
+		if err := z.buendel.Fuege("betriebsereignis", z.quelle, d.Zeit, ereignis, d.Meta["grund"], d.Meta["meldung"]); err != nil {
+			return err
+		}
+	}
+	z.letzte = d.Zeit
+	if z.parser != nil && d.Art == rohspeicher.ArtAntwort {
+		if err := z.parser.Verarbeite(Kontext{Quelle: z.quelle, Datensatz: d, Zone: v.zone, Verlaeufe: v.e.Quellen[z.quelle].Verlaeufe}, z.buendel); err != nil {
+			if z.buendel.fehler != nil {
+				return z.buendel.fehler // Schreibfehler: nicht in die Quarantäne, später erneut
+			}
+			if err := v.quarantaene(z, nummer, d, err); err != nil {
+				return err
+			}
+		}
+	}
+	v.aendere(z.quelle, func(s *QuellenStand) { s.Datensaetze++; s.LetzteZeit = d.Zeit })
+	return nil
+}
+
+func (v *Verarbeiter) quarantaene(z *zustand, nummer uint64, d rohspeicher.Datensatz, fehler error) error {
+	v.log.Warn("Datensatz in die Quarantäne gelegt", "quelle", z.quelle, "tag", z.tag.Format(time.DateOnly), "datensatz", nummer, "strom", d.Strom, "fehler", fehler)
+	v.aendere(z.quelle, func(s *QuellenStand) { s.Quarantaene++ })
+	return z.buendel.Fuege("quarantaene", z.quelle, z.tag, nummer, d.Strom, d.Zeit, fehler.Error(), time.Now().UTC())
+}
+
+// sichere schreibt das Bündel und danach den Stand.
+func (v *Verarbeiter) sichere(ctx context.Context, z *zustand) error {
+	z.buendel.ctx = ctx
+	if err := z.buendel.leere(); err != nil {
+		return err
+	}
+	if z.nr == z.gesichert {
+		return nil
+	}
+	if err := v.ziel.SetzeStand(ctx, z.quelle, z.tag, z.nr); err != nil {
+		return err
+	}
+	z.gesichert = z.nr
+	v.aendere(z.quelle, func(s *QuellenStand) {
+		s.Tag, s.Datensatz, s.Fehler = z.tag.Format(time.DateOnly), z.nr, ""
+	})
+	return nil
+}
+
+// buendel sammelt Zeilen und schreibt sie, sobald max erreicht ist oder sichere aufgerufen wird.
+type buendel struct {
+	ctx    context.Context
+	ziel   datenbank.Ziel
+	max    int
+	zeilen datenbank.Zeilen
+	anzahl int
+	seit   time.Time
+	fehler error
+}
+
+func (b *buendel) Fuege(tabelle string, werte ...any) error {
+	if b.anzahl == 0 {
+		b.seit = time.Now()
+	}
+	b.zeilen.Fuege(tabelle, werte...)
+	b.anzahl++
+	if b.anzahl >= b.max {
+		return b.leere()
+	}
+	return nil
+}
+
+func (b *buendel) faellig(abstand time.Duration) bool {
+	return b.anzahl > 0 && time.Since(b.seit) >= abstand
+}
+
+func (b *buendel) leere() error {
+	ctx := b.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tabellen := make([]string, 0, len(b.zeilen))
+	for t := range b.zeilen {
+		tabellen = append(tabellen, t)
+	}
+	sort.Strings(tabellen)
+	for _, t := range tabellen {
+		if err := b.ziel.Schreibe(ctx, t, b.zeilen[t]); err != nil {
+			b.fehler = err
+			return err
+		}
+		delete(b.zeilen, t)
+	}
+	b.anzahl, b.fehler = 0, nil
+	return nil
+}

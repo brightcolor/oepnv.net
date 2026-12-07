@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Siri xmlns="http://www.siri.org.uk/siri" xmlns:ns2="http://www.ifopt.org.uk/acsb" xmlns:ns3="http://www.ifopt.org.uk/ifopt" xmlns:ns4="http://datex2.eu/schema/2_0RC1/2_0" xmlns:ns5="http://www.opengis.net/gml/3.2" version="siri:2.2">
+    <ServiceDelivery>
+        <ResponseTimestamp>2026-10-06T10:18:03Z</ResponseTimestamp>
+        <ProducerRef>dbinfrago</ProducerRef>
+        <FacilityMonitoringDelivery version="epiprt:2.1">
+            <ResponseTimestamp>2026-10-06T10:18:03Z</ResponseTimestamp>
+            <FacilityCondition>
+                <FacilityRef>diid:02b2be0f-c1da-1eef-a490-d289f35d97ae</FacilityRef>
+                <FacilityStatus>
+                    <Status>available</Status>
+                    <Description xml:lang="en">available</Description>
+                </FacilityStatus>
+            </FacilityCondition>
+            <FacilityCondition>
+                <FacilityRef>diid:02b2be0f-c1da-1eef-a490-d289f35db7ae</FacilityRef>
+                <FacilityStatus>
+                    <Status>available</Status>
+                    <Description xml:lang="en">available</Description>
+                </FacilityStatus>
+            </FacilityCondition>
+            <FacilityCondition>
+                <FacilityRef>diid:02b2be0f-c1da-1eef-a490-d6dc340ef7ae</FacilityRef>
+                <FacilityStatus>
+                    <Status>available</Status>
+                    <Description xml:lang="en">available</Description>
+                </FacilityStatus>
+            </FacilityCondition>
+            <FacilityCondition>
+                <FacilityRef>diid:02b2be0f-c1da-1eef-a490-dae2306737ae</FacilityRef>
+                <FacilityStatus>
+                    <Status>notAvailable</Status>
+                    <Description xml:lang="en">under maintenance</Description>
+                </FacilityStatus>
+            </FacilityCondition>
+            </FacilityMonitoringDelivery>
+    </ServiceDelivery>
+</Siri>

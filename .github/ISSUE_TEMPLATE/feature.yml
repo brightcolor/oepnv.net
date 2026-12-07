@@ -1,0 +1,21 @@
+name: Idee oder Wunsch
+description: Eine neue Funktion, Datenquelle oder Auswertung vorschlagen.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Welche Aufgabe möchtest du lösen?
+    validations:
+      required: true
+  - type: textarea
+    id: idee
+    attributes:
+      label: Wie könnte es aussehen?
+      description: Bei einer Datenquelle bitte Adresse, Lizenz und Zugang nennen.
+  - type: checkboxes
+    id: mitmachen
+    attributes:
+      label: Mitarbeit
+      options:
+        - label: Ich würde die Änderung selbst umsetzen.
