@@ -5,6 +5,9 @@ in Konfiguration, Datenformat oder API.
 
 ## Unveröffentlicht
 
+- Sicherheit: `golang.org/x/image` auf 0.48.0 und OpenTelemetry (`otel`, `otel/trace`) auf 1.48.0 aktualisiert. Das schließt
+  vier Meldungen von Dependabot (TIFF- und Palettenbilder in `x/image`, Längenbegrenzung in `otel/trace`).
+
 ## 0.2.0 (07.12.2026)
 
 - Der Quellcode ist öffentlich unter https://github.com/brightcolor/oepnv.net, Lizenz AGPL-3.0 mit zusätzlicher
