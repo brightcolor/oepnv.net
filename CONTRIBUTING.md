@@ -81,8 +81,30 @@ umliegenden Code an.
    des Projekts (AGPL-3.0) einreichen.
 3. Schreibe eine Commit-Nachricht, die erklärt, was sich ändert und warum.
 4. Öffne den Pull Request gegen `main` und fülle die Vorlage aus. Die CI muss grün sein.
-5. Maintainer prüfen den Beitrag und melden sich mit Rückfragen oder Änderungswünschen. Nach dem Merge
-   vergibt die Maintainer-Seite die Versionsnummer.
+5. Maintainer prüfen den Beitrag und melden sich mit Rückfragen oder Änderungswünschen. Beim Merge vergibt die
+   CI die Versionsnummer (nächster Abschnitt).
+
+## Version und Tag beim Merge
+
+GitHub vergibt die Version, sobald ein Pull Request nach `main` gemergt ist (`.github/workflows/release.yml`).
+Pull Requests ändern `VERSION` und `internal/version/version.go` nicht, damit gleichzeitige Pull Requests nicht an
+diesen Dateien kollidieren.
+
+- **Stufe:** Sie kommt aus den Labels des Pull Requests, die ein Maintainer setzt. `major` hebt die erste Stelle an
+  (`0.4.2` wird `1.0.0`), `minor` die zweite (`0.4.2` wird `0.5.0`), `patch` die dritte (`0.4.2` wird `0.4.3`).
+  Trägt ein Pull Request mehrere dieser Labels, gilt das höchste. Ohne eines gilt `patch`. Als Faustregel:
+  `major` für Brüche in Konfiguration, Datenformat oder API, `minor` für neue Funktionen, `patch` für Korrekturen.
+- **Ablauf:** Der Lauf nimmt die höchste Version unter den Tags `v*` (ohne Tag die Datei `VERSION`), rechnet mit
+  `bin/next-version` und trägt das Ergebnis mit `bin/set-version` ein: in `VERSION`, in die Konstante in
+  `internal/version/version.go` und in `README.md`, `CHANGELOG.md` und `docs/betrieb.md`. Dann entstehen ein Commit
+  (`Version X.Y.Z (Pull Request #N)`, mit `[skip ci]`) und das annotierte Tag `vX.Y.Z`. Die Läufe warten aufeinander.
+  Der Push nach `main` läuft über einen Deploy-Key (Secret `RELEASE_DEPLOY_KEY`), der im Regelsatz „main“ als Ausnahme steht.
+- **Hinweise „seit Version“:** Wo die Nummer im Text steht (Changelog, Dokumentation), schreibst du im Pull Request
+  den Platzhalter `@@VERSION@@`, zum Beispiel „seit Version @@VERSION@@“. Der Lauf ersetzt ihn beim Merge.
+- **Changelog:** Einträge stehen unter „Unveröffentlicht“. Beim Merge entsteht darunter der Abschnitt
+  `## X.Y.Z (Datum)` mit diesen Einträgen, und „Unveröffentlicht“ ist wieder leer.
+- **Tests:** `internal/version/skripte_test.go` prüft die Rechnung und das Eintragen, auch mit anderen Werten als der
+  aktuellen Version. Er prüft außerdem, dass `VERSION` und die Konstante übereinstimmen.
 
 ## Lizenz deiner Beiträge
 

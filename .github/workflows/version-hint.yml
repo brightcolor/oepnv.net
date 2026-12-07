@@ -1,0 +1,26 @@
+# Weist einen Pull Request darauf hin, dass er VERSION nicht ändert: Die Version vergibt .github/workflows/release.yml beim Merge. Der Lauf bleibt
+# grün; ändert ein Pull Request VERSION oder die Konstante in internal/version/version.go doch, steht ein Hinweis im Protokoll des Laufs,
+# und die Änderung zählt beim Merge nicht.
+name: Hinweis zur Version
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Version im Pull Request
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if git diff --name-only "origin/$BASE...HEAD" | grep -Eqx 'VERSION|internal/version/version.go'; then
+            echo "::warning file=VERSION::Dieser Pull Request ändert die Version. Das ist nicht nötig: GitHub vergibt die Version beim Merge nach dem Label major, minor oder patch (ohne Label: patch). Die Änderung kann hier entfallen, sie zählt beim Merge nicht."
+          fi

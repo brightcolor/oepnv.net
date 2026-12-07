@@ -12,6 +12,10 @@ in Konfiguration, Datenformat oder API.
 - Neu im Repository: `README.md` für Mitwirkende, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`,
   `INSTANCES.md`, Vorlagen für Issues und Pull Requests und eine CI mit GitHub Actions.
 - Der Modulpfad lautet jetzt `github.com/brightcolor/oepnv.net`.
+- Die Versionsnummer vergibt GitHub beim Merge eines Pull Requests nach `main`: Das Label `major`, `minor` oder
+  `patch` bestimmt die Stufe (ohne Label `patch`), die CI trägt die Nummer ein und setzt das Tag `vX.Y.Z`.
+  Neu sind `VERSION`, `bin/next-version`, `bin/set-version` und `.github/workflows/release.yml`. Der Ablauf steht
+  in `CONTRIBUTING.md`.
 
 ## 0.1.0 (07.10.2026)
 
