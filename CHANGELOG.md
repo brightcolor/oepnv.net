@@ -5,6 +5,8 @@ in Konfiguration, Datenformat oder API.
 
 ## Unveröffentlicht
 
+## 0.2.1 (07.12.2026)
+
 - Sicherheit: `golang.org/x/image` auf 0.48.0 und OpenTelemetry (`otel`, `otel/trace`) auf 1.48.0 aktualisiert. Das schließt
   vier Meldungen von Dependabot (TIFF- und Palettenbilder in `x/image`, Längenbegrenzung in `otel/trace`).
 
