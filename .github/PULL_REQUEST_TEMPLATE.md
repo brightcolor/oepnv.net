@@ -8,6 +8,6 @@
 - [ ] Neue oder geänderte Werte (Schwellen, Zeiträume, Adressen, Listen) sind Einstellungen mit Vorgabe, Prüfung und Eintrag in `deploy/fahrtenschreiber.beispiel.toml`
 - [ ] Neue Fehlermeldungen nennen Ursache und nächsten Schritt
 - [ ] Tests decken das Verhalten ab, auch mit anderen Werten als der Vorgabe
-- [ ] Dokumentation und `CHANGELOG.md` (Abschnitt „Unveröffentlicht“) sind ergänzt
+- [ ] Dokumentation und `CHANGELOG.md` (Abschnitt „Unveröffentlicht“) sind ergänzt; `VERSION` bleibt unverändert, die Version vergibt die CI beim Merge
 - [ ] Keine Zugangsdaten, echten Mailadressen oder privaten Server im Beitrag
 - [ ] Commits sind signiert (`git commit -s`, Developer Certificate of Origin)
