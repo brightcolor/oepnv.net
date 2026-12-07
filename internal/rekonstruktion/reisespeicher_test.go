@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -12,6 +13,7 @@ import (
 // speicherQuelle ist die Testquelle mit einem Reisespeicher im Speicher.
 type speicherQuelle struct {
 	*testQuelle
+	mu       sync.Mutex // Rechnung und Schreiben laufen in mehreren Goroutinen
 	zeiten   map[string][]ReiseFahrt
 	anfragen []Reiseanfrage
 	geraeumt []time.Time
@@ -23,6 +25,8 @@ func (q *speicherQuelle) schluessel(k Reiseschluessel, d Datum) string {
 	return strings.Join([]string{k.Von, k.Nach, d.String()}, "|") + "|" + string(rune('0'+k.Stand))
 }
 func (q *speicherQuelle) LiesReisezeiten(_ context.Context, k Reiseschluessel, tage []Datum) (map[Datum][]ReiseFahrt, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	q.gelesen++
 	aus := map[Datum][]ReiseFahrt{}
 	for _, d := range tage {
@@ -33,14 +37,20 @@ func (q *speicherQuelle) LiesReisezeiten(_ context.Context, k Reiseschluessel, t
 	return aus, nil
 }
 func (q *speicherQuelle) SchreibeReisezeiten(_ context.Context, k Reiseschluessel, d Datum, f []ReiseFahrt) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	q.zeiten[q.schluessel(k, d)] = f
 	return nil
 }
 func (q *speicherQuelle) MerkeReiseanfrage(_ context.Context, r Reiseanfrage) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	q.anfragen = append(q.anfragen, r)
 	return nil
 }
 func (q *speicherQuelle) GefragteReisen(_ context.Context, seit time.Time) ([]Reiseanfrage, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	var aus []Reiseanfrage
 	for _, r := range q.anfragen {
 		if !r.Gefragt.Before(seit) {
@@ -50,6 +60,8 @@ func (q *speicherQuelle) GefragteReisen(_ context.Context, seit time.Time) ([]Re
 	return aus, nil
 }
 func (q *speicherQuelle) RaeumeReisenAuf(_ context.Context, stand int, vor time.Time) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	q.geraeumt, q.stand = append(q.geraeumt, vor), stand
 	return nil
 }

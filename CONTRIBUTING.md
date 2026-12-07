@@ -26,6 +26,9 @@ go test -race ./...
 
 `gofmt -l .` gibt nichts aus, wenn alles formatiert ist. Die CI führt dieselben Prüfungen aus.
 
+`go test -race` braucht cgo: einen C-Compiler und die zlib-Entwicklungsdateien (Debian und Ubuntu:
+`sudo apt install gcc zlib1g-dev pkg-config`). Ohne beides lässt sich `go test ./...` ohne `-race` ausführen; die CI prüft mit `-race`.
+
 ### Tests gegen ein echtes ClickHouse
 
 Einige Tests laufen gegen eine Datenbank und überspringen sich, solange `FS_TEST_CLICKHOUSE` fehlt.
