@@ -5,6 +5,8 @@ in Konfiguration, Datenformat oder API.
 
 ## Unveröffentlicht
 
+## 0.3.1 (07.12.2026)
+
 - `deploy/aktualisieren.sh` meldet beim ersten Lauf ohne Datei `VERSION` „unbekannt“ und schreibt keine Fehlerzeile mehr.
 
 ## 0.3.0 (07.12.2026)
